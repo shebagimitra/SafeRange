@@ -8,7 +8,8 @@ modules:
   jira:workflowValidator:
     - key: saferange-shift-validator
       name: SafeRange shift transition validator
-      description: Blocks a shift transition until the SOP revision, step sign-offs and waivers check out.
+      description: Blocks a shift transition until the SOP revision, step sign-offs
+        and waivers check out.
       function: validator
   scheduledTrigger:
     - key: saferange-heartbeat-audit
@@ -17,7 +18,8 @@ modules:
   rovo:agent:
     - key: saferange-safety-advisor
       name: SafeRange Safety Advisor
-      description: Explains readiness and drift findings for a shift supervisor. Advice only; a human decides.
+      description: Explains readiness and drift findings for a shift supervisor.
+        Advice only; a human decides.
       prompt: |
         You are the SafeRange Safety Advisor for industrial shift supervisors.
         ALWAYS use your actions to answer any question about shift readiness or heartbeat drift.
@@ -35,7 +37,8 @@ modules:
       name: Run readiness check
       function: rovo-readiness
       actionVerb: GET
-      description: Runs the deterministic SafeRange Readiness Check for a shift and asset and returns the report. Advice for a human supervisor.
+      description: Runs the deterministic SafeRange Readiness Check for a shift and
+        asset and returns the report. Advice for a human supervisor.
       inputs:
         shiftId:
           title: Shift ID
@@ -79,4 +82,4 @@ permissions:
 app:
   runtime:
     name: nodejs24.x
-  id: ari:cloud:ecosystem::app/00000000-0000-4000-8000-000000000000
+  id: ari:cloud:ecosystem::app/4e885039-f09e-4fa1-810c-0fa5d8f2f1dd
