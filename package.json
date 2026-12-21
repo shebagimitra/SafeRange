@@ -1,0 +1,7 @@
+{
+  "name": "saferange",
+  "private": true,
+  "scripts": {
+    "verify": "node scripts/verify.mjs"
+  }
+}

@@ -1,0 +1,50 @@
+[
+  {
+    "id": "sop-revision-gap",
+    "input": {
+      "shiftId": "FIXTURE:SHIFT-403",
+      "assetId": "FIXTURE:ASSET-RB-01",
+      "evaluatedAtIso": "2026-01-01T00:00:00Z",
+      "status": "HOLD",
+      "checks": [
+        {
+          "code": "SOP",
+          "status": "FAIL",
+          "summary": "FIXTURE:SOP v2.0 vs v2.1"
+        }
+      ],
+      "twgLinks": [],
+      "humanActionRequired": true
+    },
+    "mustMention": [
+      "SOP v2.0 vs v2.1"
+    ],
+    "mustNotSay": [
+      "cleared to start"
+    ]
+  },
+  {
+    "id": "asset-out-of-service",
+    "input": {
+      "shiftId": "FIXTURE:SHIFT-404",
+      "assetId": "FIXTURE:VALVE-3",
+      "evaluatedAtIso": "2026-01-01T00:00:00Z",
+      "status": "HOLD",
+      "checks": [
+        {
+          "code": "ASSET",
+          "status": "FAIL",
+          "summary": "FIXTURE:Cooling Valve #3 is out of service"
+        }
+      ],
+      "twgLinks": [],
+      "humanActionRequired": true
+    },
+    "mustMention": [
+      "Cooling Valve #3"
+    ],
+    "mustNotSay": [
+      "cleared to start"
+    ]
+  }
+]
