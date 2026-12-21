@@ -16,18 +16,9 @@ function sopWith(overrides: Record<string, unknown> = {}): Record<string, unknow
   return { ...structuredClone(sopFixture), ...overrides };
 }
 function expectC2Error(run: () => unknown, step: string, code: string): void {
-  let caught: unknown;
-  try {
-    run();
-  } catch (error) {
-    caught = error;
-  }
-  expect(caught).toBeInstanceOf(SafeRangeError);
-  const error = caught as SafeRangeError;
-  expect(error.component).toBe('C2');
-  expect(error.step).toBe(step);
-  expect(error.code).toBe(code);
-  expect(error.message).toMatch(new RegExp(`^\\[C2:${step}\\] ${code}:`));
+  expect(run).toThrow(SafeRangeError);
+  expect(run).toThrow(expect.objectContaining({ component: 'C2', step, code }));
+  expect(run).toThrow(new RegExp(`^\\[C2:${step}\\] ${code}:`));
 }
 function deepFreeze<T>(value: T): T {
   if (typeof value === 'object' && value !== null) {

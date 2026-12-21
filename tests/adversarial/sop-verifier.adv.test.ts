@@ -15,15 +15,8 @@ function sopWith(overrides: Record<string, unknown> = {}): Record<string, unknow
   return { ...structuredClone(sopFixture), ...overrides };
 }
 function expectC2Error(run: () => unknown, step: string, code: string): void {
-  let caught: unknown;
-  try {
-    run();
-  } catch (error) {
-    caught = error;
-  }
-  expect(caught).toBeInstanceOf(SafeRangeError);
-  const error = caught as SafeRangeError;
-  expect([error.component, error.step, error.code]).toEqual(['C2', step, code]);
+  expect(run).toThrow(SafeRangeError);
+  expect(run).toThrow(expect.objectContaining({ component: 'C2', step, code }));
 }
 
 // Non-blank version strings, with surrounding padding generated separately.

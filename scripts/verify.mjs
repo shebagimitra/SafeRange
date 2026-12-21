@@ -49,6 +49,8 @@ const checks = [
   { name: 'Headers and docstrings', missing: [!existsSync('scripts/check-headers.mjs') && 'scripts/check-headers.mjs'], command: process.execPath, args: ['scripts/check-headers.mjs'] },
   { name: 'Gitleaks', missing: [!gitleaks && 'gitleaks executable on PATH'], command: gitleaks, args: ['dir', '.', '--config', '.gitleaks.toml', '--redact', '--no-banner', '--verbose'] },
   { name: 'Vitest', missing: [!vitest && 'local vitest package', !hasTests('tests') && 'test files under tests/'], command: process.execPath, args: [vitest, 'run'] },
+  // C9 dashboard runs in its own DOM (jsdom) environment, separate from root Node-environment Vitest.
+  { name: 'Dashboard smoke (C9)', missing: [!existsSync('static/dashboard/package.json') && 'static/dashboard/package.json', !existsSync('static/dashboard/node_modules') && 'static/dashboard dependencies (npm --prefix static/dashboard install)'], command: 'npm', args: ['--prefix', 'static/dashboard', 'test'], shell: process.platform === 'win32' },
 ];
 
 let failed = false;
@@ -60,7 +62,7 @@ for (const check of checks) {
     continue;
   }
   console.log(`\nRUN ${check.name}`);
-  const result = spawnSync(check.command, check.args, { stdio: 'inherit' });
+  const result = spawnSync(check.command, check.args, { stdio: 'inherit', shell: check.shell === true });
   if (result.error || result.status !== 0) {
     console.error(`FAIL ${check.name}: ${result.error?.message || `exit ${result.status ?? result.signal}`}`);
     failed = true;
