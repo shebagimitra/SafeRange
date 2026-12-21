@@ -1,0 +1,228 @@
+/**
+ * PURPOSE: C8 Forge resolver functions for the SafeRange Control Dashboard (Blueprint 6.3). Thin glue: validate payload, load data, delegate to C1-C7, persist.
+ * INPUT: HandlerDeps and unknown resolver payloads from C9 via @forge/bridge invoke(...).
+ * OUTPUT: DashboardState, ReadinessReport, ShiftRecord, or HeartbeatAuditSummary, matching static/dashboard/src/types.ts ResolverMap.
+ * CALLED BY: Forge resolver wiring (P5), src/handlers/rovo.ts (shared runReadinessCheck), and tests/handlers/forge-handlers.test.ts.
+ * CALLS: zod, src/components/{drift-detector,sop-verifier,readiness-engine,seed-sandbox} (C1, C2, C3, C7), src/contracts/*, src/handlers/internal.ts, src/shared/*.
+ * IF IT BREAKS CHECK: tests/handlers/forge-handlers.test.ts and the 'C8' log lines.
+ */
+import { z } from 'zod';
+import { assessDrift } from '../components/drift-detector/index';
+import { evaluateReadiness } from '../components/readiness-engine/index';
+import { applySimulatedEvent, parseIndustryPreset } from '../components/seed-sandbox/index';
+import { verifySopRevision } from '../components/sop-verifier/index';
+import { AssetStatusSchema } from '../contracts/asset';
+import { FiniteNumber, NonEmptyString } from '../contracts/common';
+import { ReadinessReportSchema, type ReadinessReport } from '../contracts/readiness';
+import { PresetIdSchema, SimulatedEventSchema, type IndustryPreset } from '../contracts/sandbox';
+import { ShiftRecordSchema, type ShiftRecord } from '../contracts/shift';
+import {
+  assetFallbackKey,
+  heartbeatsKey,
+  presetActiveKey,
+  readinessKey,
+  shiftKey,
+  sopFallbackKey,
+  twgFallbackKey,
+  type HandlerDeps,
+} from '../shared/atlassian-clients';
+import { createLogger } from '../shared/logger';
+import {
+  auditAndPublish,
+  c8Error,
+  callUpstream,
+  HeartbeatListSchema,
+  loadActivePreset,
+  loadAsset,
+  loadHeartbeats,
+  loadShift,
+  loadSop,
+  loadTwgLinks,
+  parsePayload,
+  readOptional,
+  writeKey,
+} from './internal';
+
+const logger = createLogger('C8');
+
+/** Dashboard view: the active preset plus the last stored readiness report for its active shift. */
+export interface DashboardState {
+  readonly preset: IndustryPreset;
+  readonly lastReadiness: ReadinessReport | null;
+}
+
+/** Human-readable result of a dashboard-triggered heartbeat audit. */
+export interface HeartbeatAuditSummary {
+  readonly message: string;
+}
+
+const ReadinessPayloadSchema = z.strictObject({ shiftId: NonEmptyString, assetId: NonEmptyString });
+const LogStepPayloadSchema = z.strictObject({
+  shiftId: NonEmptyString,
+  stepId: NonEmptyString,
+  operatorId: NonEmptyString,
+  sensorValue: FiniteNumber.nullable(),
+});
+const LoadPresetPayloadSchema = z.strictObject({ presetId: PresetIdSchema });
+const InjectEventPayloadSchema = z.strictObject({ event: SimulatedEventSchema });
+const AuditPayloadSchema = z.strictObject({ assetId: NonEmptyString });
+
+/**
+ * Readiness Check advice for a human supervisor. Shared verbatim by the dashboard resolver and the Rovo action.
+ * Loads the shift, asset, latest SOP, Teamwork Graph links and heartbeat history, then delegates to C2, C1 and C3,
+ * and stores the report as `readiness:<shiftId>`. Never an automatic clearance: humanActionRequired is always true.
+ * IN: deps: HandlerDeps; payload: unknown ({ shiftId, assetId }: non-empty strings, no extra keys).
+ * OUT: ReadinessReport exactly as computed by C3.
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); ('C8', 'load-shift', 'SHIFT_NOT_FOUND' | 'ASSET_MISMATCH');
+ *             ('C8', 'load-asset' | 'load-sop' | 'load-twg', 'UPSTREAM_FAILED' | 'UPSTREAM_INVALID' | '<X>_NOT_FOUND');
+ *             storage errors from src/handlers/internal.ts; C1/C2/C3 SafeRangeErrors propagate unchanged.
+ */
+export async function runReadinessCheck(deps: HandlerDeps, payload?: unknown): Promise<ReadinessReport> {
+  const { shiftId, assetId } = parsePayload(ReadinessPayloadSchema, payload);
+  logger.info('readiness', 'readiness check started', { shiftId, assetId });
+  const shift = await loadShift(deps, shiftId);
+  if (shift.assetId !== assetId) {
+    throw c8Error('load-shift', 'ASSET_MISMATCH', `shift ${shiftId} runs on asset ${shift.assetId}, not ${assetId}`);
+  }
+  const asset = await loadAsset(deps, assetId);
+  const latestSop = await loadSop(deps, shift.sopId);
+  const twgLinks = await loadTwgLinks(deps, assetId);
+  const heartbeats = await loadHeartbeats(deps, assetId);
+  const report = evaluateReadiness({
+    shiftId,
+    asset,
+    sopCheck: verifySopRevision(shift, latestSop),
+    drift: assessDrift(assetId, heartbeats),
+    twgLinks,
+    nowIso: deps.clock.nowIso(),
+  });
+  await writeKey(deps, readinessKey(shiftId), report, 'store-readiness');
+  logger.info('readiness', 'readiness check finished', { shiftId, assetId, status: report.status });
+  return report;
+}
+
+/**
+ * Current dashboard state.
+ * IN: deps: HandlerDeps; payload is ignored (the resolver takes no request body).
+ * OUT: DashboardState with the active preset and `readiness:<activeShiftId>` (null when never checked).
+ * FAILS-WITH: SafeRangeError('C8', 'load-preset', 'PRESET_NOT_FOUND'); storage errors from src/handlers/internal.ts.
+ */
+export async function getDashboardState(deps: HandlerDeps): Promise<DashboardState> {
+  const preset = await loadActivePreset(deps);
+  return dashboardStateFor(deps, preset);
+}
+
+/**
+ * Record a completed step sign-off on a stored shift, stamped with the injected clock.
+ * IN: deps: HandlerDeps; payload: unknown ({ shiftId, stepId, operatorId: non-empty strings; sensorValue: finite number | null }).
+ * OUT: the updated, validated ShiftRecord (also stored at `shift:<shiftId>`); other steps are unchanged.
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); ('C8', 'load-shift', 'SHIFT_NOT_FOUND');
+ *             ('C8', 'log-step', 'STEP_NOT_FOUND' | 'STEP_ALREADY_COMPLETED' | 'SHIFT_INVALID'); storage errors from src/handlers/internal.ts.
+ */
+export async function logStepCheck(deps: HandlerDeps, payload?: unknown): Promise<ShiftRecord> {
+  const { shiftId, stepId, operatorId, sensorValue } = parsePayload(LogStepPayloadSchema, payload);
+  const shift = await loadShift(deps, shiftId);
+  const target = shift.steps.find((step) => step.stepId === stepId);
+  if (target === undefined) {
+    throw c8Error('log-step', 'STEP_NOT_FOUND', `step ${stepId} is not in shift ${shiftId}`);
+  }
+  if (target.completedAtIso !== null) {
+    throw c8Error('log-step', 'STEP_ALREADY_COMPLETED', `step ${stepId} of shift ${shiftId} was already signed off at ${target.completedAtIso}`);
+  }
+  const completedAtIso = deps.clock.nowIso();
+  const candidate = {
+    ...shift,
+    steps: shift.steps.map((step) => (step.stepId === stepId ? { ...step, completedAtIso, operatorId, sensorValue } : step)),
+  };
+  const parsed = ShiftRecordSchema.safeParse(candidate);
+  if (!parsed.success) {
+    throw c8Error('log-step', 'SHIFT_INVALID', z.prettifyError(parsed.error), parsed.error);
+  }
+  await writeKey(deps, shiftKey(shiftId), parsed.data, 'log-step');
+  logger.info('log-step', 'step sign-off recorded', { shiftId, stepId, completedAtIso });
+  return parsed.data;
+}
+
+/**
+ * Load and activate a demo industry preset (validated by C7). Seeds `heartbeats:<assetId>` only when that key is absent,
+ * so existing history is never overwritten, and refreshes the asset, SOP and Teamwork Graph fallback registries.
+ * IN: deps: HandlerDeps; payload: unknown ({ presetId: 'chemical' | 'nuclear' | 'explosives' }).
+ * OUT: DashboardState for the newly active preset.
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); ('C8', 'load-preset', 'PRESET_NOT_FOUND' | 'UPSTREAM_FAILED');
+ *             storage errors from src/handlers/internal.ts; C7 SafeRangeError('C7', 'validate', 'PRESET_INVALID') propagates unchanged.
+ */
+export async function loadDemoPreset(deps: HandlerDeps, payload?: unknown): Promise<DashboardState> {
+  const { presetId } = parsePayload(LoadPresetPayloadSchema, payload);
+  const raw = await callUpstream('load-preset', `seed preset ${presetId}`, () => deps.seeds.loadPreset(presetId));
+  if (raw === undefined || raw === null) {
+    throw c8Error('load-preset', 'PRESET_NOT_FOUND', `no seed data for preset ${presetId}`);
+  }
+  const preset = parseIndustryPreset(raw);
+  await writeKey(deps, presetActiveKey(), preset, 'activate-preset');
+  await writeKey(deps, shiftKey(preset.activeShift.shiftId), preset.activeShift, 'activate-preset');
+  await writeKey(deps, sopFallbackKey(preset.sop.sopId), preset.sop, 'activate-preset');
+  for (const asset of preset.assets) {
+    await writeKey(deps, assetFallbackKey(asset.assetId), asset, 'activate-preset');
+    const links = preset.twgLinks.filter((link) => link.sourceAssetId === asset.assetId);
+    await writeKey(deps, twgFallbackKey(asset.assetId), links, 'activate-preset');
+    const existing = await readOptional(deps, heartbeatsKey(asset.assetId), HeartbeatListSchema, 'seed-heartbeats');
+    if (existing === undefined) {
+      const seeded = preset.heartbeats.filter((record) => record.assetId === asset.assetId);
+      await writeKey(deps, heartbeatsKey(asset.assetId), seeded, 'seed-heartbeats');
+    } else {
+      logger.info('seed-heartbeats', 'heartbeat history already present; left untouched', { assetId: asset.assetId, recordCount: existing.length });
+    }
+  }
+  logger.info('activate-preset', 'demo preset activated', { presetId });
+  return dashboardStateFor(deps, preset);
+}
+
+/**
+ * Apply one Judge Sandbox event to the active preset through C7 and persist the result. Nothing is stored if C7 rejects the event.
+ * IN: deps: HandlerDeps; payload: unknown ({ event: SimulatedEvent }).
+ * OUT: DashboardState for the updated preset (also stored as 'preset:active', `shift:<id>` and `sop:<sopId>`).
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); ('C8', 'load-preset', 'PRESET_NOT_FOUND');
+ *             storage errors from src/handlers/internal.ts; C7 SafeRangeErrors propagate unchanged.
+ */
+export async function injectSimulatedEvent(deps: HandlerDeps, payload?: unknown): Promise<DashboardState> {
+  const { event } = parsePayload(InjectEventPayloadSchema, payload);
+  const preset = await loadActivePreset(deps);
+  const next = applySimulatedEvent(preset, event);
+  await writeKey(deps, presetActiveKey(), next, 'apply-event');
+  await writeKey(deps, shiftKey(next.activeShift.shiftId), next.activeShift, 'apply-event');
+  await writeKey(deps, sopFallbackKey(next.sop.sopId), next.sop, 'apply-event');
+  logger.info('apply-event', 'simulated event applied', { type: event.type, shiftId: event.shiftId });
+  return dashboardStateFor(deps, next);
+}
+
+/**
+ * Dashboard-triggered heartbeat audit for one asset, using the same append-and-publish path as the scheduled trigger.
+ * A known asset without the active shift is audited with no shifts (C6 then reports "no active shifts").
+ * IN: deps: HandlerDeps; payload: unknown ({ assetId: non-empty string }).
+ * OUT: HeartbeatAuditSummary with a one-line message.
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); ('C8', 'load-preset', 'PRESET_NOT_FOUND');
+ *             ('C8', 'load-asset', 'ASSET_NOT_FOUND'); ('C8', 'load-shift', 'SHIFT_NOT_FOUND'); ('C8', 'publish-report', 'UPSTREAM_FAILED');
+ *             storage errors from src/handlers/internal.ts; C6 SafeRangeErrors propagate unchanged.
+ */
+export async function triggerHeartbeatAudit(deps: HandlerDeps, payload?: unknown): Promise<HeartbeatAuditSummary> {
+  const { assetId } = parsePayload(AuditPayloadSchema, payload);
+  const preset = await loadActivePreset(deps);
+  if (!preset.assets.some((asset) => asset.assetId === assetId)) {
+    const registered = await readOptional(deps, assetFallbackKey(assetId), AssetStatusSchema, 'load-asset');
+    if (registered === undefined) {
+      throw c8Error('load-asset', 'ASSET_NOT_FOUND', `asset ${assetId} is not in the active preset or the asset registry`);
+    }
+  }
+  const shifts = preset.activeShift.assetId === assetId ? [await loadShift(deps, preset.activeShift.shiftId)] : [];
+  const outcome = await auditAndPublish(deps, assetId, shifts);
+  return {
+    message:
+      `Heartbeat audit ${outcome.auditDateIso} for asset ${outcome.assetId}: ${outcome.heartbeatCount} shift(s) audited, ` +
+      `${outcome.exceptionCount} exception(s). Daily Report published to Confluence (page ${outcome.publishedPageId}).`,
+  };
+}
+
+async function dashboardStateFor(deps: HandlerDeps, preset: IndustryPreset): Promise<DashboardState> {
+  const lastReadiness = await readOptional(deps, readinessKey(preset.activeShift.shiftId), ReadinessReportSchema, 'load-readiness');
+  return { preset, lastReadiness: lastReadiness === undefined ? null : lastReadiness };
+}
