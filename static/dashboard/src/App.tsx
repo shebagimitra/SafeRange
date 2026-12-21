@@ -9,7 +9,8 @@ import { Launchpad } from './components/Launchpad';
 import { RovoPanel } from './components/RovoPanel';
 import { Sandbox, sandboxCards, type ActivityEntry, type SandboxCard } from './components/Sandbox';
 import { SwissCheese } from './components/SwissCheese';
-import type { DashboardState, PresetId, ReadinessReport } from './types';
+import { Waivers, type DemoActor } from './components/Waivers';
+import type { DashboardState, PresetId, ReadinessReport, ValidationDecision } from './types';
 import { errorMessage, isPresetNotFound, timeStamp } from './util';
 
 type TwgLink = ReadinessReport['twgLinks'][number];
@@ -31,6 +32,9 @@ export function App() {
   const [log, setLog] = useState<ActivityEntry[]>([]);
   const [highlight, setHighlight] = useState<string | null>(null);
   const [inspected, setInspected] = useState<TwgLink | null>(null);
+  const [gate, setGate] = useState<ValidationDecision | null>(null);
+  const [gateError, setGateError] = useState<string | null>(null);
+  const [gateNonce, setGateNonce] = useState(0);
 
   const run = useCallback(async (action: () => Promise<void>) => {
     setBusy(true);
@@ -80,6 +84,60 @@ export function App() {
   }, []);
 
   const shift = state?.preset.activeShift;
+
+  // Re-check the C4 gate whenever the shift, its sign-offs or its waivers change (and on demand).
+  const gateKey = shift
+    ? `${shift.shiftId}|${shift.steps.map((s) => s.completedAtIso ?? '-').join(',')}|${(state?.waivers ?? []).map((w) => `${w.waiverId}:${w.status}`).join(',')}|${gateNonce}`
+    : null;
+  useEffect(() => {
+    if (gateKey === null) return;
+    const shiftId = gateKey.split('|')[0] ?? '';
+    let cancelled = false;
+    void (async () => {
+      try {
+        const decision = await invoke('checkWorkflowGate', { shiftId });
+        if (cancelled) return;
+        setGate(decision);
+        setGateError(null);
+      } catch (err) {
+        if (!cancelled) setGateError(errorMessage(err));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [gateKey]);
+
+  /** Waiver calls report their own errors to the waiver panel so the form keeps its state. Returns the error text, or null. */
+  const waiverAction = async (action: () => Promise<void>): Promise<string | null> => {
+    setBusy(true);
+    try {
+      await action();
+      return null;
+    } catch (err) {
+      return errorMessage(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const requestWaiver = (stepId: string, reason: string, actor: DemoActor) =>
+    waiverAction(async () => {
+      if (!shift) return;
+      const created = await invoke('requestWaiver', { shiftId: shift.shiftId, stepId, reason, requestedBy: actor.id });
+      setState((cur) => (cur ? { ...cur, waivers: [...cur.waivers, created] } : cur));
+      addLog(`Waiver ${created.waiverId} requested for step ${stepId} by ${actor.id}`);
+      setToast({ kind: 'info', title: 'Waiver requested', text: `${created.waiverId} is PENDING until a second person approves it.` });
+    });
+
+  const approveWaiver = (waiverId: string, durationMinutes: number, actor: DemoActor) =>
+    waiverAction(async () => {
+      if (!shift) return;
+      const updated = await invoke('approveWaiver', { shiftId: shift.shiftId, waiverId, approverId: actor.id, approverRoles: actor.roles, durationMinutes });
+      setState((cur) => (cur ? { ...cur, waivers: cur.waivers.map((w) => (w.waiverId === updated.waiverId ? updated : w)) } : cur));
+      addLog(`Waiver ${waiverId} approved by ${actor.id} for ${durationMinutes} min`);
+      setToast({ kind: 'ok', title: 'Waiver approved', text: `${waiverId} approved by ${actor.id} for ${durationMinutes} min.` });
+    });
 
   const loadPreset = (presetId: PresetId) =>
     run(async () => {
@@ -172,6 +230,7 @@ export function App() {
               <Checklist shift={shift} changedStepIds={state.preset.sop.changedStepIds} busy={busy} onSignOff={signOff} />
               <Equipment assets={state.preset.assets} activeAssetId={shift.assetId} />
             </div>
+            <Waivers shift={shift} waivers={state.waivers} gate={gate} gateError={gateError} busy={busy} onRecheck={() => setGateNonce((n) => n + 1)} onRequest={requestWaiver} onApprove={approveWaiver} />
             <div className="grid-two">
               <Sandbox cards={sandboxCards(state)} log={log} busy={busy} onInject={(c) => void inject(c)} />
               <RovoPanel

@@ -10,10 +10,20 @@ import { verifySopRevision } from '../../src/components/sop-verifier/index';
 import { validateShiftTransition } from '../../src/components/workflow-validator/index';
 import type { AssetStatus } from '../../src/contracts/asset';
 import type { PresetId } from '../../src/contracts/sandbox';
+import type { ShiftRecord } from '../../src/contracts/shift';
 import type { SopMetadata } from '../../src/contracts/sop';
 import type { TwgLink } from '../../src/contracts/twg';
 import { getDriftHistory, runReadinessCheck as rovoRunReadinessCheck } from '../../src/handlers/rovo';
-import { getDashboardState, injectSimulatedEvent, loadDemoPreset, logStepCheck, runReadinessCheck } from '../../src/handlers/resolvers';
+import {
+  approveWaiver,
+  checkWorkflowGate,
+  getDashboardState,
+  injectSimulatedEvent,
+  loadDemoPreset,
+  logStepCheck,
+  requestWaiver,
+  runReadinessCheck,
+} from '../../src/handlers/resolvers';
 import { scheduledHeartbeatAudit } from '../../src/handlers/trigger';
 import { workflowValidator } from '../../src/handlers/validator';
 import { createSeedLoader, normalizeRawSeed } from '../../src/seed/normalize';
@@ -372,5 +382,58 @@ describe('preset switching chemical -> nuclear -> explosives', () => {
     const back = await loadDemoPreset(deps, { presetId: 'chemical' });
     expect(back.preset.presetId).toBe('chemical');
     expect((env.store.get(heartbeatsKey('CHEM-SKID-01')) as unknown[]).length).toBe(6);
+  });
+});
+
+describe('waiver round trip C5 -> C8 -> C4', () => {
+  it('blocks an incomplete step, keeps it blocked while PENDING, rejects self-approval, unlocks on Safety Officer approval, and re-blocks at expiry', async () => {
+    const env = createHarness('2026-12-21T09:00:00Z');
+    const { deps } = env;
+    const shiftId = 'CHEM-107';
+    await loadDemoPreset(deps, { presetId: 'chemical' });
+
+    // Arrange: current SOP version and every step signed except the last one, so the waiver is the only thing that can open the gate.
+    const shift = env.store.get(shiftKey(shiftId)) as ShiftRecord;
+    const sop = env.store.get(sopFallbackKey(shift.sopId)) as SopMetadata;
+    const target = shift.steps[shift.steps.length - 1];
+    if (target === undefined) throw new Error('chemical shift has no steps');
+    expect(sop.requiredStepIds).toContain(target.stepId);
+    env.store.set(shiftKey(shiftId), {
+      ...shift,
+      sopVersionUsed: sop.latestApprovedVersion,
+      steps: shift.steps.map((step, index) =>
+        step.stepId === target.stepId ? step : { ...step, completedAtIso: `2026-12-21T08:00:0${index}Z`, operatorId: 'operator-1', sensorValue: null },
+      ),
+    });
+
+    // 1. incomplete step blocks
+    const blocked = await checkWorkflowGate(deps, { shiftId });
+    expect(blocked.allowed).toBe(false);
+    expect(blocked.blockingReasons).toEqual([`Required step ${target.stepId} is not complete and has no valid approved waiver`]);
+    expect(blocked.appliedWaiverIds).toEqual([]);
+
+    // 2. a PENDING waiver does not open the gate
+    const pending = await requestWaiver(deps, { shiftId, stepId: target.stepId, reason: 'Sampling port blocked, manual sample taken', requestedBy: 'operator-1' });
+    expect(pending).toMatchObject({ status: 'PENDING', approvedBy: null, expiresAtIso: null, createdAtIso: '2026-12-21T09:00:00Z' });
+    expect((await getDashboardState(deps)).waivers).toEqual([pending]);
+    await expect(checkWorkflowGate(deps, { shiftId })).resolves.toEqual(blocked);
+
+    // 3. self-approval and a non-officer are rejected by C5 and leave the waiver PENDING
+    const approval = { shiftId, waiverId: pending.waiverId, durationMinutes: 60 };
+    await expect(approveWaiver(deps, { ...approval, approverId: 'operator-1', approverRoles: ['SAFETY_OFFICER'] })).rejects.toThrow(/SELF_APPROVAL/);
+    await expect(approveWaiver(deps, { ...approval, approverId: 'operator-2', approverRoles: ['OPERATOR'] })).rejects.toThrow(/ROLE_REQUIRED/);
+    await expect(checkWorkflowGate(deps, { shiftId })).resolves.toEqual(blocked);
+
+    // 4. Safety Officer approval unlocks exactly that step
+    const approved = await approveWaiver(deps, { ...approval, approverId: 'safety-officer-1', approverRoles: ['SAFETY_OFFICER'] });
+    expect(approved).toMatchObject({ status: 'APPROVED', approvedBy: 'safety-officer-1', expiresAtIso: '2026-12-21T10:00:00Z' });
+    expect((await getDashboardState(deps)).waivers).toEqual([approved]);
+    await expect(checkWorkflowGate(deps, { shiftId })).resolves.toEqual({ allowed: true, blockingReasons: [], appliedWaiverIds: [approved.waiverId] });
+
+    // 5. the waiver is invalid at expiresAtIso (strictly later required) and after it
+    env.setNow('2026-12-21T10:00:00Z');
+    await expect(checkWorkflowGate(deps, { shiftId })).resolves.toEqual(blocked);
+    env.setNow('2026-12-21T10:00:01Z');
+    await expect(checkWorkflowGate(deps, { shiftId })).resolves.toEqual(blocked);
   });
 });

@@ -17,10 +17,13 @@ import type { HandlerDeps } from './shared/atlassian-clients';
 import type { DriftAssessment } from './contracts/drift';
 import type { ReadinessReport } from './contracts/readiness';
 import {
+  approveWaiver,
+  checkWorkflowGate,
   getDashboardState,
   injectSimulatedEvent,
   loadDemoPreset,
   logStepCheck,
+  requestWaiver,
   triggerHeartbeatAudit,
 } from './handlers/resolvers';
 import { getDriftHistory, runReadinessCheck } from './handlers/rovo';
@@ -88,6 +91,10 @@ resolver.define('logStepCheck', ({ payload }: ResolverRequest) => logStepCheck(c
 resolver.define('triggerHeartbeatAudit', ({ payload }: ResolverRequest) => triggerHeartbeatAudit(createHandlerDeps(), payload));
 resolver.define('loadDemoPreset', ({ payload }: ResolverRequest) => loadDemoPreset(createHandlerDeps(), payload));
 resolver.define('injectSimulatedEvent', ({ payload }: ResolverRequest) => injectSimulatedEvent(createHandlerDeps(), payload));
+resolver.define('requestWaiver', ({ payload }: ResolverRequest) => requestWaiver(createHandlerDeps(), payload));
+// VERIFY #6: approverRoles comes from the demo actor payload until Phase P6 wires the live Jira safety-officers group lookup API.
+resolver.define('approveWaiver', ({ payload }: ResolverRequest) => approveWaiver(createHandlerDeps(), payload));
+resolver.define('checkWorkflowGate', ({ payload }: ResolverRequest) => checkWorkflowGate(createHandlerDeps(), payload));
 
 /** Dashboard resolver entrypoint (manifest function `resolver`). */
 export const handler = resolver.getDefinitions();

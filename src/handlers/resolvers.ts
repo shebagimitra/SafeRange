@@ -1,7 +1,7 @@
 /**
  * PURPOSE: C8 Forge resolver functions for the SafeRange Control Dashboard (Blueprint 6.3). Thin glue: validate payload, load data, delegate to C1-C7, persist.
  * INPUT: HandlerDeps and unknown resolver payloads from C9 via @forge/bridge invoke(...).
- * OUTPUT: DashboardState, ReadinessReport, ShiftRecord, or HeartbeatAuditSummary, matching static/dashboard/src/types.ts ResolverMap.
+ * OUTPUT: DashboardState, ReadinessReport, ShiftRecord, or HeartbeatAuditSummary, matching static/dashboard/src/types.ts ResolverMap, plus WaiverRecord and ValidationDecision for the waiver flow.
  * CALLED BY: Forge resolver wiring (P5), src/handlers/rovo.ts (shared runReadinessCheck), and tests/handlers/forge-handlers.test.ts.
  * CALLS: zod, src/components/{drift-detector,sop-verifier,readiness-engine,seed-sandbox} (C1, C2, C3, C7), src/contracts/*, src/handlers/internal.ts, src/shared/*.
  * IF IT BREAKS CHECK: tests/handlers/forge-handlers.test.ts and the 'C8' log lines.
@@ -10,12 +10,15 @@ import { z } from 'zod';
 import { assessDrift } from '../components/drift-detector/index';
 import { evaluateReadiness } from '../components/readiness-engine/index';
 import { applySimulatedEvent, parseIndustryPreset } from '../components/seed-sandbox/index';
+import { approveWaiverRequest, createWaiverRequest } from '../components/waiver-manager/index';
 import { verifySopRevision } from '../components/sop-verifier/index';
 import { AssetStatusSchema } from '../contracts/asset';
 import { FiniteNumber, NonEmptyString } from '../contracts/common';
 import { ReadinessReportSchema, type ReadinessReport } from '../contracts/readiness';
 import { PresetIdSchema, SimulatedEventSchema, type IndustryPreset } from '../contracts/sandbox';
 import { ShiftRecordSchema, type ShiftRecord } from '../contracts/shift';
+import type { ValidationDecision } from '../contracts/validation';
+import type { WaiverRecord } from '../contracts/waiver';
 import {
   assetFallbackKey,
   heartbeatsKey,
@@ -24,6 +27,7 @@ import {
   shiftKey,
   sopFallbackKey,
   twgFallbackKey,
+  waiversKey,
   type HandlerDeps,
 } from '../shared/atlassian-clients';
 import { createLogger } from '../shared/logger';
@@ -38,10 +42,13 @@ import {
   loadShift,
   loadSop,
   loadTwgLinks,
+  loadWaivers,
   parsePayload,
   readOptional,
   writeKey,
 } from './internal';
+
+import { workflowValidator } from './validator';
 
 const logger = createLogger('C8');
 
@@ -49,6 +56,8 @@ const logger = createLogger('C8');
 export interface DashboardState {
   readonly preset: IndustryPreset;
   readonly lastReadiness: ReadinessReport | null;
+  /** Waivers stored for the active shift (waivers:<shiftId>); empty only when the key is absent. */
+  readonly waivers: WaiverRecord[];
 }
 
 /** Human-readable result of a dashboard-triggered heartbeat audit. */
@@ -66,6 +75,16 @@ const LogStepPayloadSchema = z.strictObject({
 const LoadPresetPayloadSchema = z.strictObject({ presetId: PresetIdSchema });
 const InjectEventPayloadSchema = z.strictObject({ event: SimulatedEventSchema });
 const AuditPayloadSchema = z.strictObject({ assetId: NonEmptyString });
+const RequestWaiverPayloadSchema = z.strictObject({ shiftId: NonEmptyString, stepId: NonEmptyString, reason: z.string(), requestedBy: NonEmptyString });
+const ApproveWaiverPayloadSchema = z.strictObject({
+  shiftId: NonEmptyString,
+  waiverId: NonEmptyString,
+  approverId: NonEmptyString,
+  approverRoles: z.array(z.string()),
+  durationMinutes: FiniteNumber,
+});
+const CheckGatePayloadSchema = z.strictObject({ shiftId: NonEmptyString });
+const MAX_ID_ATTEMPTS = 1000;
 
 /**
  * Readiness Check advice for a human supervisor. Shared verbatim by the dashboard resolver and the Rovo action.
@@ -225,6 +244,65 @@ export async function triggerHeartbeatAudit(deps: HandlerDeps, payload?: unknown
   };
 }
 
+/**
+ * Create a PENDING waiver request for one step of a stored shift (C5) and append it to `waivers:<shiftId>`.
+ * IN: deps: HandlerDeps; payload: unknown ({ shiftId, stepId, reason, requestedBy }: strings, no extra keys; C5 enforces reason length).
+ * OUT: the new PENDING WaiverRecord.
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); ('C8', 'load-shift', 'SHIFT_NOT_FOUND');
+ *             ('C8', 'request-waiver', 'STEP_NOT_FOUND' | 'WAIVER_ID_CONFLICT'); storage errors from src/handlers/internal.ts; C5 errors propagate unchanged.
+ */
+export async function requestWaiver(deps: HandlerDeps, payload?: unknown): Promise<WaiverRecord> {
+  const { shiftId, stepId, reason, requestedBy } = parsePayload(RequestWaiverPayloadSchema, payload);
+  const shift = await loadShift(deps, shiftId);
+  if (!shift.steps.some((step) => step.stepId === stepId)) {
+    throw c8Error('request-waiver', 'STEP_NOT_FOUND', `step ${stepId} is not in shift ${shiftId}`);
+  }
+  const existing = await loadWaivers(deps, shiftId);
+  // The Forge id counter restarts on every invocation, so skip ids already stored for this shift.
+  let waiverId = deps.ids.nextId('WVR');
+  for (let attempt = 1; existing.some((waiver) => waiver.waiverId === waiverId); attempt += 1) {
+    if (attempt >= MAX_ID_ATTEMPTS) {
+      throw c8Error('request-waiver', 'WAIVER_ID_CONFLICT', `could not allocate an unused waiver id for shift ${shiftId}`);
+    }
+    waiverId = deps.ids.nextId('WVR');
+  }
+  const created = createWaiverRequest({ waiverId, shiftId, stepId, reason, requestedBy, nowIso: deps.clock.nowIso() });
+  await writeKey(deps, waiversKey(shiftId), [...existing, created], 'request-waiver');
+  logger.info('request-waiver', 'waiver requested', { shiftId, stepId, waiverId });
+  return created;
+}
+
+/**
+ * Approve a stored PENDING waiver (C5 enforces second person, SAFETY_OFFICER role and duration) and replace it in `waivers:<shiftId>`.
+ * `approverRoles` comes from the caller payload (demo actor); the live Jira group lookup is a VERIFY item.
+ * IN: deps: HandlerDeps; payload: unknown ({ shiftId, waiverId, approverId, approverRoles: string[], durationMinutes: number }, no extra keys).
+ * OUT: the updated APPROVED WaiverRecord.
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); ('C8', 'load-waiver', 'WAIVER_NOT_FOUND');
+ *             storage errors from src/handlers/internal.ts; C5 SafeRangeErrors (SELF_APPROVAL, ROLE_REQUIRED, ...) propagate unchanged.
+ */
+export async function approveWaiver(deps: HandlerDeps, payload?: unknown): Promise<WaiverRecord> {
+  const { shiftId, waiverId, approverId, approverRoles, durationMinutes } = parsePayload(ApproveWaiverPayloadSchema, payload);
+  const existing = await loadWaivers(deps, shiftId);
+  const target = existing.find((waiver) => waiver.waiverId === waiverId);
+  if (target === undefined) {
+    throw c8Error('load-waiver', 'WAIVER_NOT_FOUND', `waiver ${waiverId} is not stored for shift ${shiftId}`);
+  }
+  const approved = approveWaiverRequest({ waiver: target, approverId, approverRoles, durationMinutes, nowIso: deps.clock.nowIso() });
+  await writeKey(deps, waiversKey(shiftId), existing.map((waiver) => (waiver.waiverId === waiverId ? approved : waiver)), 'approve-waiver');
+  logger.info('approve-waiver', 'waiver approved', { shiftId, waiverId });
+  return approved;
+}
+
+/**
+ * Preview the live transition gate for the dashboard. Delegates to the C4 workflow validator handler with the stored waivers.
+ * IN: deps: HandlerDeps; payload: unknown ({ shiftId: non-empty string }, no extra keys).
+ * OUT: ValidationDecision exactly as returned by workflowValidator.
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); every error of workflowValidator propagates unchanged.
+ */
+export async function checkWorkflowGate(deps: HandlerDeps, payload?: unknown): Promise<ValidationDecision> {
+  const { shiftId } = parsePayload(CheckGatePayloadSchema, payload);
+  return workflowValidator(deps, { shiftId });
+}
 async function dashboardStateFor(deps: HandlerDeps, preset: IndustryPreset): Promise<DashboardState> {
   // `shift:<id>` is the single source of truth for the live checklist; preset.activeShift is only the seed snapshot.
   const liveShift = await readOptional(deps, shiftKey(preset.activeShift.shiftId), ShiftRecordSchema, 'load-shift');
@@ -232,5 +310,6 @@ async function dashboardStateFor(deps: HandlerDeps, preset: IndustryPreset): Pro
   return {
     preset: liveShift === undefined ? preset : { ...preset, activeShift: liveShift },
     lastReadiness: lastReadiness === undefined ? null : lastReadiness,
+    waivers: await loadWaivers(deps, preset.activeShift.shiftId),
   };
 }

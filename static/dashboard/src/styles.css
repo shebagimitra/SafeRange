@@ -234,3 +234,34 @@ th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #ebeef4; f
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
 }
+
+/* Workflow Gate & Waivers */
+.gate { border: 1px solid var(--line); border-left: 8px solid var(--slate-400); border-radius: 10px; padding: 10px 14px; background: #f8fafc; }
+.gate-allowed { border-left-color: var(--green); background: var(--green-bg); }
+.gate-blocked { border-left-color: var(--red); background: var(--red-bg); }
+.gate-top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.gate-verdict { font-weight: 800; letter-spacing: 0.05em; padding: 4px 12px; border-radius: 8px; color: #fff; background: var(--slate-400); }
+.gate-allowed .gate-verdict { background: var(--green); }
+.gate-blocked .gate-verdict { background: var(--red); }
+.gate-title { font-weight: 700; }
+.gate-btn { margin-left: auto; }
+.gate-reasons { margin: 8px 0 0; padding-left: 20px; color: #7a1209; font-size: 0.88rem; }
+.gate-applied { margin: 8px 0 0; }
+.persona { margin: 14px 0 10px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.segmented-light { border-color: var(--line); flex-wrap: wrap; }
+.segmented-light button { color: var(--text); border-right-color: var(--line); }
+.waiver-error { background: var(--red-bg); border: 2px solid var(--red); color: #7a1209; padding: 10px 14px; border-radius: 10px; margin-bottom: 10px; display: flex; gap: 8px; align-items: center; }
+.waiver-error .btn-link { margin-left: auto; color: #7a1209; }
+.waiver-form { display: grid; grid-template-columns: 140px 1fr auto; gap: 10px; align-items: end; padding: 10px 12px; background: #f4f8ff; border: 1px solid var(--line); border-radius: 10px; }
+.waiver-form label, .waiver-approve label { display: flex; flex-direction: column; gap: 3px; font-size: 0.78rem; font-weight: 600; }
+.waiver-form input, .waiver-form select, .waiver-approve select { font: inherit; padding: 6px 8px; border: 1px solid #b7c2d6; border-radius: 6px; min-width: 0; }
+.waiver-as { grid-column: 1 / -1; margin: 0; }
+.waivers { list-style: none; padding: 0; margin: 12px 0 0; display: flex; flex-direction: column; gap: 8px; }
+.waiver { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; }
+.waiver-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.waiver-approve { display: flex; align-items: end; gap: 10px; margin-top: 6px; }
+.waiver-PENDING { background: var(--amber-bg); color: #6b4200; }
+.waiver-APPROVED { background: var(--green-bg); color: #0b5a3b; }
+.waiver-REJECTED { background: var(--red-bg); color: #7a1209; }
+.waiver-EXPIRED { background: #e8ecf3; color: var(--slate-600); }
+@media (max-width: 600px) { .waiver-form { grid-template-columns: 1fr; } }

@@ -306,3 +306,65 @@ describe('dashboard (mock mode)', () => {
     expect(warnSpy).not.toHaveBeenCalled();
   });
 });
+
+describe('Workflow Gate & Time-Limited Waivers', () => {
+  it('requests as op-1, rejects self-approval, then the Safety Officer approves and the gate updates', async () => {
+    const user = userEvent.setup();
+    const calls = spyBridge();
+    render(<App />);
+    await ready();
+
+    const strip = await screen.findByTestId('gate-strip');
+    await waitFor(() => expect(screen.getByTestId('gate-verdict')).toHaveTextContent('BLOCKED'));
+    expect(within(strip).getByRole('list', { name: 'Blocking reasons' }).textContent).toContain('Required step C1 ');
+    expect(screen.getByTestId('gate-applied')).toHaveTextContent('Applied waivers: none');
+    expect(screen.getByText(/Demo Actor Mode/)).toHaveTextContent('live Jira group lookup connects in Phase P6');
+    expect(screen.getByRole('button', { name: /Line Operator \(op-1, roles: \[\]\)/, pressed: true })).toBeInTheDocument();
+
+    // Reason too short: blocked client-side, no resolver call.
+    await user.type(screen.getByLabelText(/Reason/), 'short');
+    await user.click(screen.getByRole('button', { name: 'Request Waiver' }));
+    expect(await screen.findByText(/at least 10 characters/)).toBeInTheDocument();
+    expect(calls).not.toContain('requestWaiver');
+
+    await user.clear(screen.getByLabelText(/Reason/));
+    await user.type(screen.getByLabelText(/Reason/), 'Sensor offline for calibration');
+    await user.click(screen.getByRole('button', { name: 'Request Waiver' }));
+    const list = await screen.findByRole('list', { name: 'Waivers' });
+    const waiverId = within(list).getAllByRole('listitem')[0]!.querySelector('strong')!.textContent ?? '';
+    expect(waiverId).not.toBe('');
+    expect(screen.getByTestId('waiver-status-' + waiverId)).toHaveTextContent('PENDING');
+    expect(calls).toContain('requestWaiver');
+
+    // Self-approval as op-1 is rejected by C5 and the waiver stays PENDING.
+    await user.click(screen.getByRole('button', { name: 'Approve Waiver ' + waiverId }));
+    expect(await screen.findByTestId('waiver-error')).toHaveTextContent('SELF_APPROVAL');
+    expect(screen.getByTestId('waiver-status-' + waiverId)).toHaveTextContent('PENDING');
+
+    // Operators without the role cannot approve either.
+    await user.click(screen.getByRole('button', { name: /Line Operator 2 \(op-2/ }));
+    await user.click(screen.getByRole('button', { name: 'Approve Waiver ' + waiverId }));
+    await waitFor(() => expect(screen.getByTestId('waiver-error')).toHaveTextContent('ROLE_REQUIRED'));
+
+    // Safety Officer approves for 15 minutes.
+    await user.click(screen.getByRole('button', { name: /Safety Officer \(safety-officer-1, roles: \["SAFETY_OFFICER"\]\)/ }));
+    await user.selectOptions(screen.getByLabelText('Duration for ' + waiverId), '15');
+    const gateChecks = calls.filter((c) => c === 'checkWorkflowGate').length;
+    await user.click(screen.getByRole('button', { name: 'Approve Waiver ' + waiverId }));
+    await waitFor(() => expect(screen.getByTestId('waiver-status-' + waiverId)).toHaveTextContent('APPROVED'));
+    // The waived step (C1) no longer blocks. The gate stays BLOCKED for other reasons, and C4 lists applied waivers only on an ALLOWED decision.
+    await waitFor(() => expect(within(screen.getByTestId('gate-strip')).getByRole('list', { name: 'Blocking reasons' }).textContent).not.toContain('Required step C1 '));
+    expect(calls.filter((c) => c === 'checkWorkflowGate').length).toBeGreaterThan(gateChecks);
+    expect(screen.queryByTestId('waiver-error')).not.toBeInTheDocument();
+    expect(within(list).getAllByRole('listitem')[0]).toHaveTextContent('approved by safety-officer-1');
+
+    await user.click(screen.getByRole('button', { name: 'Re-check Gate' }));
+    await waitFor(() => expect(calls.filter((c) => c === 'checkWorkflowGate').length).toBeGreaterThan(gateChecks + 1));
+    expect(document.body.textContent).not.toMatch(/AI clearance/i);
+    expect(document.body.textContent).not.toContain('\ufffd');
+    // The only console.error lines are the real C5 handler's structured audit logs for the two rejections above (no UI or React errors).
+    const logged = (errorSpy.mock.calls as unknown[][]).map((c) => JSON.parse(String(c[0])) as { component: string; meta: { code: string } });
+    expect(logged.map((l: { component: string; meta: { code: string } }) => [l.component, l.meta.code])).toEqual([['C5', 'SELF_APPROVAL'], ['C5', 'ROLE_REQUIRED']]);
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+});

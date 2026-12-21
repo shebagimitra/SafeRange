@@ -9,6 +9,7 @@ import { assessDrift } from '../../src/components/drift-detector/index';
 import { evaluateReadiness } from '../../src/components/readiness-engine/index';
 import { applySimulatedEvent, parseIndustryPreset } from '../../src/components/seed-sandbox/index';
 import { verifySopRevision } from '../../src/components/sop-verifier/index';
+import { approveWaiverRequest, createWaiverRequest } from '../../src/components/waiver-manager/index';
 import { validateShiftTransition } from '../../src/components/workflow-validator/index';
 import { HeartbeatRecordSchema, type HeartbeatRecord } from '../../src/contracts/heartbeat';
 import { ReadinessReportSchema } from '../../src/contracts/readiness';
@@ -17,10 +18,13 @@ import { ShiftRecordSchema, type ShiftRecord } from '../../src/contracts/shift';
 import { WaiverRecordSchema, type WaiverRecord } from '../../src/contracts/waiver';
 import { getDriftHistory, runReadinessCheck as rovoRunReadinessCheck } from '../../src/handlers/rovo';
 import {
+  approveWaiver,
+  checkWorkflowGate,
   getDashboardState,
   injectSimulatedEvent,
   loadDemoPreset,
   logStepCheck,
+  requestWaiver,
   runReadinessCheck,
   triggerHeartbeatAudit,
 } from '../../src/handlers/resolvers';
@@ -215,13 +219,13 @@ describe('rovo.getDriftHistory', () => {
 describe('resolvers.getDashboardState', () => {
   it('returns the active preset with lastReadiness null before any check', async () => {
     const env = makeEnv();
-    await expect(getDashboardState(env.deps)).resolves.toEqual({ preset, lastReadiness: null });
+    await expect(getDashboardState(env.deps)).resolves.toEqual({ preset, lastReadiness: null, waivers: [waiver] });
   });
 
   it('returns the stored lastReadiness after a check', async () => {
     const env = makeEnv();
     const report = await runReadinessCheck(env.deps, { shiftId: SHIFT_ID, assetId: ASSET_ID });
-    await expect(getDashboardState(env.deps)).resolves.toEqual({ preset, lastReadiness: report });
+    await expect(getDashboardState(env.deps)).resolves.toEqual({ preset, lastReadiness: report, waivers: [waiver] });
   });
 
   it('throws PRESET_NOT_FOUND when no preset is active (no empty default state)', async () => {
@@ -259,7 +263,7 @@ describe('resolvers.loadDemoPreset', () => {
   it('validates through C7, activates the preset, stores the shift, and returns DashboardState', async () => {
     const env = makeEnv({ seedStorage: false });
     const state = await loadDemoPreset(env.deps, { presetId: 'chemical' });
-    expect(state).toEqual({ preset: parseIndustryPreset(structuredClone(presetFixture)), lastReadiness: null });
+    expect(state).toEqual({ preset: parseIndustryPreset(structuredClone(presetFixture)), lastReadiness: null, waivers: [] });
     expect(env.store.get(presetActiveKey())).toEqual(state.preset);
     expect(env.store.get(shiftKey(SHIFT_ID))).toEqual(shift);
   });
@@ -417,5 +421,101 @@ describe('validator.workflowValidator', () => {
     await expectC8(workflowValidator(down.deps, { shiftId: SHIFT_ID }), 'load-sop', 'UPSTREAM_FAILED');
     await expectC8(workflowValidator(makeEnv().deps, { shiftId: '' }), 'validate-payload', 'PAYLOAD_INVALID');
     await expectC8(workflowValidator(makeEnv().deps, undefined), 'validate-payload', 'PAYLOAD_INVALID');
+  });
+});
+
+describe('DashboardState.waivers', () => {
+  it('returns stored waivers from injectSimulatedEvent and [] only when the key is absent', async () => {
+    const env = makeEnv();
+    await expect(injectSimulatedEvent(env.deps, { event: eventOfType('SOP_VERSION_BUMP') })).resolves.toMatchObject({ waivers: [waiver] });
+    env.store.delete(waiversKey(SHIFT_ID));
+    await expect(injectSimulatedEvent(env.deps, { event: eventOfType('MISSED_CHECK') })).resolves.toMatchObject({ waivers: [] });
+  });
+});
+
+describe('resolvers.requestWaiver', () => {
+  const payload = { shiftId: SHIFT_ID, stepId: 'step-2', reason: 'FIXTURE:Sampling port blocked, manual sample taken', requestedBy: 'FIXTURE:op-1' };
+
+  it('creates a PENDING waiver through C5 and appends it to waivers:<shiftId>', async () => {
+    const env = makeEnv();
+    const created = await requestWaiver(env.deps, payload);
+    expect(created).toEqual(createWaiverRequest({ waiverId: 'WVR-1', ...payload, nowIso: NOW }));
+    expect(created.status).toBe('PENDING');
+    expect(env.store.get(waiversKey(SHIFT_ID))).toEqual([waiver, created]);
+  });
+
+  it('starts the list when waivers:<shiftId> is absent and skips ids that are already stored', async () => {
+    const env = makeEnv();
+    env.store.delete(waiversKey(SHIFT_ID));
+    await requestWaiver(env.deps, payload);
+    const counter = { n: 0 };
+    const deps: HandlerDeps = { ...env.deps, ids: { nextId: (prefix) => `${prefix}-${(counter.n += 1)}` } };
+    const second = await requestWaiver(deps, payload);
+    expect(second.waiverId).toBe('WVR-2');
+    expect(env.store.get(waiversKey(SHIFT_ID))).toHaveLength(2);
+  });
+
+  it('rejects bad payloads, a missing shift, a missing step and C5 input errors without writing', async () => {
+    const env = makeEnv();
+    await expectC8(requestWaiver(env.deps, { ...payload, extra: 1 }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(requestWaiver(env.deps, undefined), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(requestWaiver(makeEnv({ seedStorage: false }).deps, payload), 'load-shift', 'SHIFT_NOT_FOUND');
+    await expectC8(requestWaiver(env.deps, { ...payload, stepId: 'step-999' }), 'request-waiver', 'STEP_NOT_FOUND');
+    await expect(requestWaiver(env.deps, { ...payload, reason: 'short' })).rejects.toThrow(/^\[C5:validate\] INPUT_INVALID/);
+    expect(env.setSpy).not.toHaveBeenCalled();
+  });
+
+  it('fails with WAIVER_ID_CONFLICT when no unused id can be allocated', async () => {
+    const env = makeEnv();
+    const deps: HandlerDeps = { ...env.deps, ids: { nextId: () => waiver.waiverId } };
+    await expectC8(requestWaiver(deps, payload), 'request-waiver', 'WAIVER_ID_CONFLICT');
+  });
+});
+
+describe('resolvers.approveWaiver', () => {
+  const pending = createWaiverRequest({ waiverId: 'WVR-9', shiftId: SHIFT_ID, stepId: 'step-2', reason: 'FIXTURE:Sampling port blocked, manual sample', requestedBy: 'FIXTURE:op-1', nowIso: '2026-12-20T07:00:00Z' });
+  const payload = { shiftId: SHIFT_ID, waiverId: 'WVR-9', approverId: 'FIXTURE:so-1', approverRoles: ['SAFETY_OFFICER'], durationMinutes: 60 };
+  function pendingEnv(): Env {
+    const env = makeEnv();
+    env.store.set(waiversKey(SHIFT_ID), [structuredClone(waiver), structuredClone(pending)]);
+    return env;
+  }
+
+  it('approves through C5, replaces only the matching waiver and persists it', async () => {
+    const env = pendingEnv();
+    const approved = await approveWaiver(env.deps, payload);
+    expect(approved).toEqual(approveWaiverRequest({ waiver: pending, approverId: 'FIXTURE:so-1', approverRoles: ['SAFETY_OFFICER'], durationMinutes: 60, nowIso: NOW }));
+    expect(approved).toMatchObject({ status: 'APPROVED', approvedBy: 'FIXTURE:so-1', expiresAtIso: '2026-12-20T09:00:00Z' });
+    expect(env.store.get(waiversKey(SHIFT_ID))).toEqual([waiver, approved]);
+  });
+
+  it('lets C5 reject self-approval and an unauthorized approver untouched, without writing', async () => {
+    const env = pendingEnv();
+    await expect(approveWaiver(env.deps, { ...payload, approverId: 'FIXTURE:op-1' })).rejects.toThrow(/^\[C5:self-approval\] SELF_APPROVAL/);
+    await expect(approveWaiver(env.deps, { ...payload, approverRoles: ['OPERATOR'] })).rejects.toThrow(/^\[C5:unauthorized\] ROLE_REQUIRED/);
+    await expect(approveWaiver(env.deps, { ...payload, durationMinutes: 5 })).rejects.toThrow(/^\[C5:duration\] DURATION_INVALID/);
+    expect(env.setSpy).not.toHaveBeenCalled();
+  });
+
+  it('throws WAIVER_NOT_FOUND for an unknown waiver or an absent list, and PAYLOAD_INVALID for bad payloads', async () => {
+    await expectC8(approveWaiver(pendingEnv().deps, { ...payload, waiverId: 'WVR-404' }), 'load-waiver', 'WAIVER_NOT_FOUND');
+    const empty = makeEnv();
+    empty.store.delete(waiversKey(SHIFT_ID));
+    await expectC8(approveWaiver(empty.deps, payload), 'load-waiver', 'WAIVER_NOT_FOUND');
+    await expectC8(approveWaiver(pendingEnv().deps, { ...payload, approverRoles: 'SAFETY_OFFICER' }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(approveWaiver(pendingEnv().deps, { ...payload, durationMinutes: '60' }), 'validate-payload', 'PAYLOAD_INVALID');
+  });
+});
+
+describe('resolvers.checkWorkflowGate', () => {
+  it('returns exactly what workflowValidator returns for the stored waivers', async () => {
+    const env = makeEnv();
+    await expect(checkWorkflowGate(env.deps, { shiftId: SHIFT_ID })).resolves.toEqual(await workflowValidator(env.deps, { shiftId: SHIFT_ID }));
+  });
+
+  it('rejects an invalid payload and propagates SHIFT_NOT_FOUND', async () => {
+    await expectC8(checkWorkflowGate(makeEnv().deps, { shiftId: '' }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(checkWorkflowGate(makeEnv().deps, { shiftId: SHIFT_ID, x: 1 }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(checkWorkflowGate(makeEnv({ seedStorage: false }).deps, { shiftId: SHIFT_ID }), 'load-shift', 'SHIFT_NOT_FOUND');
   });
 });

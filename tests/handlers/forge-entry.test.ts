@@ -31,7 +31,17 @@ const ASSET_ID = preset.activeShift.assetId;
 
 type ResolverFn = (request: { payload?: unknown }) => Promise<unknown>;
 
-const RESOLVER_NAMES = ['getDashboardState', 'injectSimulatedEvent', 'loadDemoPreset', 'logStepCheck', 'runReadinessCheck', 'triggerHeartbeatAudit'];
+const RESOLVER_NAMES = [
+  'approveWaiver',
+  'checkWorkflowGate',
+  'getDashboardState',
+  'injectSimulatedEvent',
+  'loadDemoPreset',
+  'logStepCheck',
+  'requestWaiver',
+  'runReadinessCheck',
+  'triggerHeartbeatAudit',
+];
 
 /** Invoke a resolver the way the Forge runtime does: handler({ call: { functionKey, payload }, context }, backendContext). */
 function definition(name: string): ResolverFn {
@@ -51,7 +61,7 @@ beforeEach(() => {
 });
 
 describe('resolver registration', () => {
-  it('registers all six dashboard resolver functions and no others', async () => {
+  it('registers all nine dashboard resolver functions and no others', async () => {
     await seedActivePreset();
     const settled = await Promise.allSettled(RESOLVER_NAMES.map((name) => definition(name)({ payload: {} })));
     for (const outcome of settled) {
@@ -68,6 +78,25 @@ describe('resolver registration', () => {
     const state = (await definition('getDashboardState')({})) as { preset: { presetId: string }; lastReadiness: unknown };
     expect(state.preset.presetId).toBe(preset.presetId);
     expect(state.lastReadiness).toBeNull();
+  });
+
+  it('wires requestWaiver, approveWaiver and checkWorkflowGate end to end through the Forge handler', async () => {
+    await seedActivePreset();
+    const stepId = (await definition('getDashboardState')({}) as { preset: { activeShift: { steps: { stepId: string }[] } } }).preset.activeShift.steps[0]?.stepId;
+    const base = { shiftId: SHIFT_ID, stepId, reason: 'Sampling port blocked, manual sample', requestedBy: 'op-1' };
+    const requested = (await definition('requestWaiver')({ payload: base })) as { waiverId: string; status: string };
+    expect(requested.status).toBe('PENDING');
+    const approveBase = { shiftId: SHIFT_ID, waiverId: requested.waiverId, durationMinutes: 60 };
+    await expect(definition('approveWaiver')({ payload: { ...approveBase, approverId: 'op-1', approverRoles: ['SAFETY_OFFICER'] } })).rejects.toMatchObject({ code: 'SELF_APPROVAL' });
+    await expect(definition('approveWaiver')({ payload: { ...approveBase, approverId: 'so-1', approverRoles: [] } })).rejects.toMatchObject({ code: 'ROLE_REQUIRED' });
+    const approved = (await definition('approveWaiver')({ payload: { ...approveBase, approverId: 'so-1', approverRoles: ['SAFETY_OFFICER'] } })) as { status: string };
+    expect(approved.status).toBe('APPROVED');
+    const state = (await definition('getDashboardState')({})) as { waivers: { waiverId: string }[] };
+    expect(state.waivers.map((w) => w.waiverId)).toEqual([requested.waiverId]);
+    const gate = (await definition('checkWorkflowGate')({ payload: { shiftId: SHIFT_ID } })) as { allowed: boolean; blockingReasons: string[] };
+    expect(gate.allowed).toBe(false);
+    expect(gate.blockingReasons.length).toBeGreaterThan(0);
+    await expect(definition('checkWorkflowGate')({ payload: {} })).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
   });
 
   it('rejects an invalid payload with the C8 PAYLOAD_INVALID error', async () => {
@@ -218,3 +247,4 @@ describe('heartbeatTrigger', () => {
     expect(vi.mocked(kvs.set)).toHaveBeenCalled();
   });
 });
+

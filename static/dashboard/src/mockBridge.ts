@@ -8,10 +8,13 @@ import chemicalSeed from '../../../seed/chemical.json';
 import explosivesSeed from '../../../seed/explosives.json';
 import nuclearSeed from '../../../seed/nuclear.json';
 import {
+  approveWaiver,
+  checkWorkflowGate,
   getDashboardState,
   injectSimulatedEvent,
   loadDemoPreset,
   logStepCheck,
+  requestWaiver,
   runReadinessCheck,
   triggerHeartbeatAudit,
 } from '../../../src/handlers/resolvers';
@@ -48,6 +51,7 @@ function createDeps(): HandlerDeps {
     return Promise.resolve(value === undefined ? null : (clone(value) as T));
   };
   let published = 0;
+  const counters = new Map<string, number>();
   return {
     storage: {
       get: (key) => Promise.resolve(clone(store.get(key))),
@@ -66,7 +70,13 @@ function createDeps(): HandlerDeps {
       },
     },
     clock: { nowIso: () => MOCK_NOW_ISO },
-    ids: { nextId: (prefix) => `${prefix}-mock` },
+    ids: {
+      nextId: (prefix) => {
+        const next = (counters.get(prefix) ?? 0) + 1;
+        counters.set(prefix, next);
+        return `${prefix}-mock-${next}`;
+      },
+    },
     seeds: createSeedLoader({ chemical: chemicalSeed, nuclear: nuclearSeed, explosives: explosivesSeed }),
   };
 }
@@ -104,5 +114,11 @@ function handle(deps: HandlerDeps, name: ResolverName, payload: unknown): Promis
       return injectSimulatedEvent(deps, payload);
     case 'triggerHeartbeatAudit':
       return triggerHeartbeatAudit(deps, payload);
+    case 'requestWaiver':
+      return requestWaiver(deps, payload);
+    case 'approveWaiver':
+      return approveWaiver(deps, payload);
+    case 'checkWorkflowGate':
+      return checkWorkflowGate(deps, payload);
   }
 }
