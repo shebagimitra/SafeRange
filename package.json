@@ -13,6 +13,9 @@
     "node": ">=20"
   },
   "dependencies": {
+    "@forge/api": "^8.6.1",
+    "@forge/kvs": "^2.1.5",
+    "@forge/resolver": "^2.0.2",
     "zod": "^4.6.7"
   },
   "devDependencies": {

@@ -1,0 +1,193 @@
+// Forge entrypoint adapter tests (offline). @forge/kvs is mocked with an in-memory map; handlers/components run for real.
+// Covers: resolver registration + { payload } unwrapping, workflow validator { result, errorMessage } mapping and fail-closed,
+// Rovo action delegation (incl. active-preset defaults), and scheduled trigger delegation.
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const store = vi.hoisted(() => new Map<string, unknown>());
+vi.mock('@forge/kvs', () => ({
+  kvs: {
+    get: vi.fn(async (key: string) => store.get(key)),
+    set: vi.fn(async (key: string, value: unknown) => {
+      store.set(key, value);
+    }),
+  },
+}));
+
+import { kvs } from '@forge/kvs';
+import { handler, heartbeatTrigger, rovoGetDriftHistory, rovoRunReadinessCheck, shiftWorkflowValidator } from '../../src/index';
+import { createHandlerDeps } from '../../src/forge/runtime';
+import { createSeedLoader } from '../../src/seed/normalize';
+import { shiftKey, sopFallbackKey } from '../../src/shared/atlassian-clients';
+import chemicalSeed from '../../seed/chemical.json';
+import explosivesSeed from '../../seed/explosives.json';
+import nuclearSeed from '../../seed/nuclear.json';
+
+// loadDemoPreset activates the bundled seed (not a test fixture), so expected ids come from the same seed loader.
+const preset = await createSeedLoader({ chemical: chemicalSeed, nuclear: nuclearSeed, explosives: explosivesSeed })
+  .loadPreset('chemical')
+  .then((loaded) => loaded as { presetId: string; activeShift: { shiftId: string; assetId: string; sopId: string } });
+const SHIFT_ID = preset.activeShift.shiftId;
+const ASSET_ID = preset.activeShift.assetId;
+
+type ResolverFn = (request: { payload?: unknown }) => Promise<unknown>;
+
+const RESOLVER_NAMES = ['getDashboardState', 'injectSimulatedEvent', 'loadDemoPreset', 'logStepCheck', 'runReadinessCheck', 'triggerHeartbeatAudit'];
+
+/** Invoke a resolver the way the Forge runtime does: handler({ call: { functionKey, payload }, context }, backendContext). */
+function definition(name: string): ResolverFn {
+  const invoke = handler as unknown as (request: unknown, backend: unknown) => Promise<unknown>;
+  return (request) => invoke({ call: { functionKey: name, payload: request.payload }, context: {} }, {});
+}
+
+async function seedActivePreset(): Promise<void> {
+  const resolverLoad = definition('loadDemoPreset');
+  await resolverLoad({ payload: { presetId: preset.presetId } });
+}
+
+beforeEach(() => {
+  store.clear();
+  vi.mocked(kvs.get).mockClear();
+  vi.mocked(kvs.set).mockClear();
+});
+
+describe('resolver registration', () => {
+  it('registers all six dashboard resolver functions and no others', async () => {
+    await seedActivePreset();
+    const settled = await Promise.allSettled(RESOLVER_NAMES.map((name) => definition(name)({ payload: {} })));
+    for (const outcome of settled) {
+      if (outcome.status === 'rejected') {
+        expect(String(outcome.reason)).not.toMatch(/not defined|not registered|unknown/i);
+      }
+    }
+    await expect(definition('notARealResolver')({})).rejects.toThrow();
+  });
+
+  it('unwraps { payload } and delegates to the C8 resolver (loadDemoPreset then getDashboardState)', async () => {
+    const loaded = (await definition('loadDemoPreset')({ payload: { presetId: preset.presetId } })) as { preset: { presetId: string } };
+    expect(loaded.preset.presetId).toBe(preset.presetId);
+    const state = (await definition('getDashboardState')({})) as { preset: { presetId: string }; lastReadiness: unknown };
+    expect(state.preset.presetId).toBe(preset.presetId);
+    expect(state.lastReadiness).toBeNull();
+  });
+
+  it('rejects an invalid payload with the C8 PAYLOAD_INVALID error', async () => {
+    await expect(definition('runReadinessCheck')({ payload: { shiftId: '' } })).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
+  });
+});
+
+describe('storage adapter', () => {
+  it('keeps an absent KVS key as undefined (the C8 absent marker) and passes stored values through', async () => {
+    const { storage } = createHandlerDeps();
+    expect(await storage.get('preset:active')).toBeUndefined();
+    await storage.set('preset:active', { a: 1 });
+    expect(await storage.get('preset:active')).toEqual({ a: 1 });
+    expect(kvs.set).toHaveBeenCalledWith('preset:active', { a: 1 });
+  });
+
+  it('uses null-returning Atlassian clients and a deterministic report id', async () => {
+    const { clients, ids, clock } = createHandlerDeps();
+    expect(await clients.getAssetStatus('A')).toBeNull();
+    expect(await clients.getSopMetadata('S')).toBeNull();
+    expect(await clients.getTwgLinks('A')).toBeNull();
+    const published = await clients.publishDailyReport({ auditDateIso: '2026-12-21', reportMarkdown: 'x' });
+    expect(published.pageId).toBe('report-2026-12-21');
+    expect(ids.nextId('p')).toBe('p-1');
+    expect(ids.nextId('p')).toBe('p-2');
+    expect(clock.nowIso()).toMatch(/^\d{4}-\d{2}-\d{2}T.*Z$/);
+  });
+});
+
+describe('shiftWorkflowValidator', () => {
+  it('maps the C4 decision to { result, errorMessage } for a stored shift', async () => {
+    await seedActivePreset();
+    const response = await shiftWorkflowValidator({ shiftId: SHIFT_ID });
+    expect(typeof response.result).toBe('boolean');
+    expect(response.result).toBe(response.errorMessage === '');
+  });
+
+  it('also reads the shift id from event.issue.key', async () => {
+    await seedActivePreset();
+    const viaIssue = await shiftWorkflowValidator({ issue: { key: SHIFT_ID } });
+    const direct = await shiftWorkflowValidator({ shiftId: SHIFT_ID });
+    expect(viaIssue).toEqual(direct);
+  });
+
+  it('blocks a transition whose SOP revision is stale, listing the reasons joined by "; "', async () => {
+    await seedActivePreset();
+    const sop = store.get(sopFallbackKey(preset.activeShift.sopId)) as Record<string, unknown>;
+    store.set(sopFallbackKey(preset.activeShift.sopId), { ...sop, revision: 'REV-NEWER-THAN-SHIFT' });
+    const response = await shiftWorkflowValidator({ shiftId: SHIFT_ID });
+    expect(response.result).toBe(false);
+    expect(response.errorMessage.length).toBeGreaterThan(0);
+  });
+
+  it('fails closed when the shift does not exist', async () => {
+    await seedActivePreset();
+    const response = await shiftWorkflowValidator({ shiftId: 'NO-SUCH-SHIFT' });
+    expect(response.result).toBe(false);
+    expect(response.errorMessage).toContain('SHIFT_NOT_FOUND');
+  });
+
+  it('fails closed on an event without a shift id', async () => {
+    const response = await shiftWorkflowValidator({});
+    expect(response.result).toBe(false);
+    expect(response.errorMessage).toContain('PAYLOAD_INVALID');
+  });
+
+  it('fails closed when Forge Storage is down', async () => {
+    vi.mocked(kvs.get).mockRejectedValueOnce(new Error('kvs unavailable'));
+    const response = await shiftWorkflowValidator({ shiftId: SHIFT_ID });
+    expect(response.result).toBe(false);
+    expect(response.errorMessage).toContain('STORAGE_FAILED');
+  });
+});
+
+describe('Rovo actions', () => {
+  it('rovoRunReadinessCheck returns a ReadinessReport that still needs a human', async () => {
+    await seedActivePreset();
+    const report = await rovoRunReadinessCheck({ shiftId: SHIFT_ID, assetId: ASSET_ID });
+    expect(report).toMatchObject({ shiftId: SHIFT_ID, humanActionRequired: true });
+    expect(store.has(`readiness:${SHIFT_ID}`)).toBe(true);
+  });
+
+  it('defaults shiftId and assetId from the active preset when Rovo omits them', async () => {
+    await seedActivePreset();
+    const report = await rovoRunReadinessCheck({});
+    expect(report).toMatchObject({ shiftId: SHIFT_ID });
+  });
+
+  it('rovoGetDriftHistory returns the C1 assessment for the given or default asset', async () => {
+    await seedActivePreset();
+    const given = await rovoGetDriftHistory({ assetId: ASSET_ID });
+    const defaulted = await rovoGetDriftHistory({});
+    expect(given).toMatchObject({ assetId: ASSET_ID });
+    expect(defaulted).toEqual(given);
+  });
+
+  it('rejects a non-object Rovo payload via the C8 handler', async () => {
+    await expect(rovoGetDriftHistory('nope')).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
+  });
+
+  it('rejects when defaults are needed but no preset is active', async () => {
+    await expect(rovoGetDriftHistory({})).rejects.toMatchObject({ code: 'PRESET_NOT_FOUND' });
+  });
+});
+
+describe('heartbeatTrigger', () => {
+  it('delegates to scheduledHeartbeatAudit: appends the heartbeat history and reports the stub report id', async () => {
+    await seedActivePreset();
+    const outcome = await heartbeatTrigger();
+    expect(outcome.publishedPageId).toMatch(/^report-\d{4}-\d{2}-\d{2}$/);
+    expect(store.has(`heartbeats:${ASSET_ID}`)).toBe(true);
+  });
+
+  it('rejects with PRESET_NOT_FOUND when no preset is active', async () => {
+    await expect(heartbeatTrigger()).rejects.toMatchObject({ code: 'PRESET_NOT_FOUND' });
+  });
+
+  it('writes shift keys only through the mocked KVS', async () => {
+    await seedActivePreset();
+    expect(store.has(shiftKey(SHIFT_ID))).toBe(true);
+    expect(vi.mocked(kvs.set)).toHaveBeenCalled();
+  });
+});

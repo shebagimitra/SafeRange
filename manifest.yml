@@ -1,0 +1,82 @@
+modules:
+  jira:globalPage:
+    - key: saferange-control
+      title: SafeRange Control
+      resource: dashboard
+      resolver:
+        function: resolver
+  jira:workflowValidator:
+    - key: saferange-shift-validator
+      name: SafeRange shift transition validator
+      description: Blocks a shift transition until the SOP revision, step sign-offs and waivers check out.
+      function: validator
+  scheduledTrigger:
+    - key: saferange-heartbeat-audit
+      function: heartbeat-trigger
+      interval: day
+  rovo:agent:
+    - key: saferange-safety-advisor
+      name: SafeRange Safety Advisor
+      description: Explains readiness and drift findings for a shift supervisor. Advice only; a human decides.
+      prompt: |
+        You are the SafeRange Safety Advisor for industrial shift supervisors.
+        ALWAYS use your actions to answer any question about shift readiness or heartbeat drift.
+        Use run-readiness-check for readiness and get-drift-history for drift. Never fabricate, estimate or guess a result.
+        If an action fails or returns nothing, say so and report the error as given.
+        Always state that a human supervisor makes the final decision. A Readiness Check is advice, never a clearance.
+      conversationStarters:
+        - Is the current shift ready to start?
+        - Show me the drift history for this asset.
+      actions:
+        - run-readiness-check
+        - get-drift-history
+  action:
+    - key: run-readiness-check
+      name: Run readiness check
+      function: rovo-readiness
+      actionVerb: GET
+      description: Runs the deterministic SafeRange Readiness Check for a shift and asset and returns the report. Advice for a human supervisor.
+      inputs:
+        shiftId:
+          title: Shift ID
+          type: string
+          required: false
+          description: Shift to check. Defaults to the active shift.
+        assetId:
+          title: Asset ID
+          type: string
+          required: false
+          description: Asset the shift runs on. Defaults to the active shift's asset.
+    - key: get-drift-history
+      name: Get drift history
+      function: rovo-drift
+      actionVerb: GET
+      description: Returns the heartbeat drift assessment for an asset.
+      inputs:
+        assetId:
+          title: Asset ID
+          type: string
+          required: false
+          description: Asset to assess. Defaults to the active shift's asset.
+  function:
+    - key: resolver
+      handler: index.handler
+    - key: validator
+      handler: index.shiftWorkflowValidator
+    - key: heartbeat-trigger
+      handler: index.heartbeatTrigger
+    - key: rovo-readiness
+      handler: index.rovoRunReadinessCheck
+    - key: rovo-drift
+      handler: index.rovoGetDriftHistory
+resources:
+  - key: dashboard
+    path: static/dashboard/dist
+permissions:
+  scopes:
+    - storage:app
+    - read:jira-work
+app:
+  runtime:
+    name: nodejs24.x
+  id: ari:cloud:ecosystem::app/00000000-0000-4000-8000-000000000000

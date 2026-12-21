@@ -91,8 +91,10 @@ function isAllowed(from, target) {
     case 'shared':
       return to.layer === 'contracts' || to.layer === 'shared';
     case 'handlers':
-    case 'src-other':
       return to.layer !== 'outside-src';
+    case 'src-other':
+      // Forge wiring (src/index.ts, src/forge/*) may also statically import the demo seed JSON so the bundler embeds it.
+      return to.layer !== 'outside-src' || /^seed\/[^/]+\.json$/.test(target);
     default:
       return true;
   }
