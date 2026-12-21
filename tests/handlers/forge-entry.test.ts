@@ -164,6 +164,33 @@ describe('Rovo actions', () => {
     expect(defaulted).toEqual(given);
   });
 
+  it('resolves a spoken batch name ("Run 107") to the active shiftId and returns the real ReadinessReport', async () => {
+    await seedActivePreset();
+    const byName = await rovoRunReadinessCheck({ shiftId: 'run 107', assetId: 'Water Distillation Trainer' });
+    const byId = await rovoRunReadinessCheck({ shiftId: SHIFT_ID, assetId: ASSET_ID });
+    expect(byName).toMatchObject({ shiftId: SHIFT_ID, humanActionRequired: true });
+    expect({ ...byName, evaluatedAtIso: '' }).toEqual({ ...byId, evaluatedAtIso: '' });
+  });
+
+  it('resolves an asset display name to its assetId for rovoGetDriftHistory', async () => {
+    await seedActivePreset();
+    const byName = await rovoGetDriftHistory({ assetId: 'Water Distillation Trainer' });
+    expect(byName).toMatchObject({ assetId: ASSET_ID });
+    expect(byName).toEqual(await rovoGetDriftHistory({ assetId: ASSET_ID }));
+  });
+
+  it('does not silently fall back for an unrecognized shiftId', async () => {
+    await seedActivePreset();
+    await expect(rovoRunReadinessCheck({ shiftId: 'NON-EXISTENT-999' })).rejects.toMatchObject({ code: 'SHIFT_NOT_FOUND' });
+  });
+
+  it('passes an unmatched or ambiguous asset name through unchanged', async () => {
+    await seedActivePreset();
+    const unknown = await rovoGetDriftHistory({ assetId: 'No Such Asset' });
+    expect(unknown).not.toMatchObject({ assetId: ASSET_ID });
+    expect(unknown).toMatchObject({ assetId: 'No Such Asset' });
+  });
+
   it('rejects a non-object Rovo payload via the C8 handler', async () => {
     await expect(rovoGetDriftHistory('nope')).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
   });

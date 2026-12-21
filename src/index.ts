@@ -13,6 +13,7 @@ import {
   withActiveDefaults,
   type ValidatorResponse,
 } from './forge/runtime';
+import type { HandlerDeps } from './shared/atlassian-clients';
 import type { DriftAssessment } from './contracts/drift';
 import type { ReadinessReport } from './contracts/readiness';
 import {
@@ -29,6 +30,57 @@ interface ResolverRequest {
   readonly payload?: unknown;
 }
 
+type IdKey = 'shiftId' | 'assetId';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isBlank(value: unknown): boolean {
+  return value === undefined || value === null || (typeof value === 'string' && value.trim().length === 0);
+}
+
+function nameMatches(query: string, candidate: string): boolean {
+  const q = query.trim().toLowerCase();
+  const c = candidate.trim().toLowerCase();
+  return q.length > 0 && (c === q || c.includes(q));
+}
+
+/**
+ * Deterministic name-to-ID resolver for Rovo actions only. Rovo may pass display names ("Run 107", "Water Distillation Trainer").
+ * Blank ids default to the active preset; names resolve to ids only on an exact/substring match (assets: exactly one); anything else is passed through unchanged so C8 still fails loudly.
+ * IN: deps, payload: unknown, keys to resolve. OUT: payload restricted to the keys with ids resolved; non-object payloads and a missing preset:active pass through untouched.
+ * FAILS-WITH: never throws itself (storage errors propagate from deps.storage.get).
+ */
+async function resolveRovoIds(deps: HandlerDeps, payload: unknown, keys: readonly IdKey[]): Promise<unknown> {
+  if (!isRecord(payload)) {
+    return payload;
+  }
+  const preset: unknown = await deps.storage.get('preset:active');
+  const active = isRecord(preset) && isRecord(preset['activeShift']) ? preset['activeShift'] : undefined;
+  if (active === undefined) {
+    return withActiveDefaults(deps, payload, keys);
+  }
+  const assets = isRecord(preset) && Array.isArray(preset['assets']) ? preset['assets'].filter(isRecord) : [];
+  const resolved: Record<string, unknown> = {};
+  for (const key of keys) {
+    const raw = payload[key];
+    if (isBlank(raw)) {
+      resolved[key] = active[key];
+    } else if (typeof raw !== 'string') {
+      resolved[key] = raw;
+    } else if (key === 'shiftId') {
+      const matchesActive = raw === active['shiftId'] || (typeof active['batchName'] === 'string' && nameMatches(raw, active['batchName']));
+      resolved[key] = matchesActive ? active['shiftId'] : raw;
+    } else if (assets.some((asset) => asset['assetId'] === raw)) {
+      resolved[key] = raw;
+    } else {
+      const matches = assets.filter((asset) => typeof asset['name'] === 'string' && nameMatches(raw, asset['name']));
+      resolved[key] = matches.length === 1 ? matches[0]?.['assetId'] : raw;
+    }
+  }
+  return resolved;
+}
 const resolver = new Resolver();
 resolver.define('getDashboardState', () => getDashboardState(createHandlerDeps()));
 resolver.define('runReadinessCheck', ({ payload }: ResolverRequest) => runReadinessCheck(createHandlerDeps(), payload));
@@ -48,7 +100,7 @@ export const handler = resolver.getDefinitions();
  */
 export async function rovoRunReadinessCheck(payload?: unknown): Promise<ReadinessReport> {
   const deps = createHandlerDeps();
-  return runReadinessCheck(deps, await withActiveDefaults(deps, payload, ['shiftId', 'assetId']));
+  return runReadinessCheck(deps, await resolveRovoIds(deps, payload, ['shiftId', 'assetId']));
 }
 
 /**
@@ -59,7 +111,7 @@ export async function rovoRunReadinessCheck(payload?: unknown): Promise<Readines
  */
 export async function rovoGetDriftHistory(payload?: unknown): Promise<DriftAssessment> {
   const deps = createHandlerDeps();
-  return getDriftHistory(deps, await withActiveDefaults(deps, payload, ['assetId']));
+  return getDriftHistory(deps, await resolveRovoIds(deps, payload, ['assetId']));
 }
 
 /**
