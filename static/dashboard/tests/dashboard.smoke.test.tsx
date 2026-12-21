@@ -46,6 +46,16 @@ describe('dashboard (mock mode)', () => {
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
+  it('Late sign-off button succeeds cleanly (no banner, no console errors/warnings)', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole('list', { name: 'Shift checklist' });
+    await user.click(screen.getByRole('button', { name: 'Late sign-off (+45 min)' }));
+    expect(await screen.findByText(/LATE_SIGN_OFF on CHEM-107/)).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
   it('switches chemical -> nuclear -> explosives -> chemical, each with its own shift and a HOLD readiness check', async () => {
     const user = userEvent.setup();
     render(<App />);

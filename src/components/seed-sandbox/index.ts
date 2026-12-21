@@ -20,6 +20,8 @@ import { createLogger } from '../../shared/logger';
 const logger = createLogger('C7');
 
 const MS_PER_MINUTE = 60_000;
+/** Deterministic operator recorded when a simulated late sign-off lands on a step nobody has signed. */
+const SANDBOX_OPERATOR_ID = 'sandbox-operator';
 
 /**
  * Validate raw seed data as a complete industry preset (chemical, nuclear, explosives).
@@ -39,7 +41,7 @@ export function parseIndustryPreset(raw: unknown): IndustryPreset {
 
 /**
  * Apply one Judge Sandbox event to a copy of the preset and return the copy.
- * LATE_SIGN_OFF sets the step completedAtIso to scheduledAtIso + lateMinutes.
+ * LATE_SIGN_OFF sets the step completedAtIso to scheduledAtIso + lateMinutes; a step with no operatorId gets 'sandbox-operator'.
  * SENSOR_SPIKE sets the step sensorValue.
  * SOP_VERSION_BUMP sets sop.latestApprovedVersion and sop.changedStepIds; the shift's sopVersionUsed is left unchanged.
  * MISSED_CHECK resets the step completedAtIso, operatorId and sensorValue to null.
@@ -48,7 +50,7 @@ export function parseIndustryPreset(raw: unknown): IndustryPreset {
  * FAILS-WITH: SafeRangeError('C7', 'validate-preset', 'PRESET_INVALID'); ('C7', 'validate-event', 'EVENT_INVALID');
  *             ('C7', 'match-shift', 'SHIFT_NOT_FOUND'); ('C7', 'match-asset', 'ASSET_NOT_FOUND'); ('C7', 'match-step', 'STEP_NOT_FOUND');
  *             ('C7', 'match-sop', 'SOP_MISMATCH'); ('C7', 'apply-event', 'VERSION_UNCHANGED' | 'TIMESTAMP_INVALID');
- *             ('C7', 'validate-output', 'OUTPUT_INVALID') if the result breaks the contract (e.g. late sign-off on a step with no operator).
+ *             ('C7', 'validate-output', 'OUTPUT_INVALID') if the result breaks the contract.
  */
 export function applySimulatedEvent(preset: IndustryPreset, event: unknown): IndustryPreset {
   const presetParsed = IndustryPresetSchema.safeParse(preset);
@@ -95,6 +97,8 @@ function applyEvent(preset: IndustryPreset, event: SimulatedEvent): void {
         throw fail('apply-event', 'TIMESTAMP_INVALID', `late sign-off of ${event.payload.lateMinutes} min is outside the representable date range`);
       }
       step.completedAtIso = completed.toISOString().replace('.000Z', 'Z');
+      // A signed step needs an operator (ShiftRecordSchema); a simulated sign-off on an unsigned step gets a fixed sandbox operator.
+      step.operatorId ??= SANDBOX_OPERATOR_ID;
       return;
     }
     case 'SENSOR_SPIKE': {

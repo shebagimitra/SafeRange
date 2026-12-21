@@ -186,7 +186,10 @@ export async function loadDemoPreset(deps: HandlerDeps, payload?: unknown): Prom
  */
 export async function injectSimulatedEvent(deps: HandlerDeps, payload?: unknown): Promise<DashboardState> {
   const { event } = parsePayload(InjectEventPayloadSchema, payload);
-  const preset = await loadActivePreset(deps);
+  const stored = await loadActivePreset(deps);
+  // shift:<id> holds the live checklist (e.g. steps signed via logStepCheck); preset:active only holds the seed snapshot.
+  const liveShift = await readOptional(deps, shiftKey(stored.activeShift.shiftId), ShiftRecordSchema, 'load-shift');
+  const preset = liveShift === undefined ? stored : { ...stored, activeShift: liveShift };
   const next = applySimulatedEvent(preset, event);
   await writeKey(deps, presetActiveKey(), next, 'apply-event');
   await writeKey(deps, shiftKey(next.activeShift.shiftId), next.activeShift, 'apply-event');

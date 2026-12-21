@@ -8,7 +8,7 @@
  */
 
 /** Every module allowed to raise a SafeRangeError. */
-export const SAFERANGE_COMPONENTS = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C8', 'C9', 'SHARED'] as const;
+export const SAFERANGE_COMPONENTS = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C8', 'C9', 'SEED', 'SHARED'] as const;
 export type SafeRangeComponent = (typeof SAFERANGE_COMPONENTS)[number];
 
 export interface SafeRangeErrorOptions {

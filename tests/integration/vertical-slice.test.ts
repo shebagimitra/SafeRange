@@ -21,6 +21,7 @@ import {
   assetFallbackKey,
   heartbeatsKey,
   presetActiveKey,
+  shiftKey,
   sopFallbackKey,
   twgFallbackKey,
   type HandlerDeps,
@@ -318,6 +319,33 @@ describe('chemical: five-step flow through the real handlers', () => {
     expect(history.windowDays).toBe(7);
   });
 
+  it('injectSimulatedEvent preserves steps already signed via logStepCheck', async () => {
+    const env = createHarness('2026-12-21T09:00:00Z');
+    const { deps } = env;
+    const shiftId = 'CHEM-107';
+    const assetId = 'CHEM-SKID-01';
+    await loadDemoPreset(deps, { presetId: 'chemical' });
+    await logStepCheck(deps, { shiftId, stepId: 'C1', operatorId: 'operator-1', sensorValue: null });
+    const injected = await injectSimulatedEvent(deps, {
+      event: { type: 'SENSOR_SPIKE', shiftId, assetId, payload: { stepId: 'C2', sensorValue: 29.5 } },
+    });
+    const steps = injected.preset.activeShift.steps;
+    expect(steps.find((step) => step.stepId === 'C1')).toMatchObject({ completedAtIso: '2026-12-21T09:00:00Z', operatorId: 'operator-1' });
+    expect(steps.find((step) => step.stepId === 'C2')?.sensorValue).toBe(29.5);
+    const stored = env.store.get(shiftKey(shiftId)) as { steps: { stepId: string; operatorId: string | null }[] };
+    expect(stored.steps.find((step) => step.stepId === 'C1')?.operatorId).toBe('operator-1');
+  });
+
+  it('late sign-off on an unsigned step succeeds through the handler and records the sandbox operator', async () => {
+    const env = createHarness('2026-12-21T09:00:00Z');
+    const { deps } = env;
+    const shiftId = 'CHEM-107';
+    await loadDemoPreset(deps, { presetId: 'chemical' });
+    const injected = await injectSimulatedEvent(deps, {
+      event: { type: 'LATE_SIGN_OFF', shiftId, assetId: 'CHEM-SKID-01', payload: { stepId: 'C1', lateMinutes: 45 } },
+    });
+    expect(injected.preset.activeShift.steps.find((step) => step.stepId === 'C1')?.operatorId).toBe('sandbox-operator');
+  });
   it('rejects an unknown preset payload loudly', async () => {
     const env = createHarness('2026-12-21T09:00:00Z');
     await expect(loadDemoPreset(env.deps, { presetId: 'biotech' })).rejects.toThrow(/PAYLOAD_INVALID/);

@@ -19,8 +19,7 @@ import { SafeRangeError, type SafeRangeComponent } from '../shared/errors';
 import { createLogger } from '../shared/logger';
 
 const logger = createLogger('SEED');
-// VERIFY: 'SEED' is not yet in SAFERANGE_COMPONENTS (src/shared is frozen for this task), so the tag is cast at the one place it is used.
-const SEED_COMPONENT = 'SEED' as unknown as SafeRangeComponent;
+const SEED_COMPONENT: SafeRangeComponent = 'SEED';
 
 const MS_PER_DAY = 86_400_000;
 const SECONDS_PER_MINUTE = 60;

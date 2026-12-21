@@ -86,7 +86,24 @@ describe('C7 applySimulatedEvent: each event type changes only its intended fiel
     step.completedAtIso = '2026-12-20T06:45:00Z';
     expect(result).toEqual(expected);
   });
-  it('SENSOR_SPIKE sets step-1 sensorValue to 96.5', () => {
+  it('LATE_SIGN_OFF on an uncompleted step (step-2) sets completedAtIso and a deterministic sandbox operatorId, and passes the schema', () => {
+    const base = loaded();
+    const target = base.activeShift.steps.find((s) => s.stepId === 'step-2');
+    expect(target?.completedAtIso).toBeNull();
+    expect(target?.operatorId).toBeNull();
+    const result = applySimulatedEvent(base, { ...event('LATE_SIGN_OFF'), payload: { stepId: 'step-2', lateMinutes: 10 } });
+    expect(() => IndustryPresetSchema.parse(result)).not.toThrow();
+    const step = result.activeShift.steps.find((s) => s.stepId === 'step-2');
+    expect(step?.completedAtIso).not.toBeNull();
+    expect(step?.operatorId).toBe('sandbox-operator');
+    expect(base.activeShift.steps.find((s) => s.stepId === 'step-2')?.operatorId).toBeNull();
+  });
+  it('LATE_SIGN_OFF on an already signed step keeps its existing operatorId', () => {
+    const base = loaded();
+    const before = base.activeShift.steps.find((s) => s.stepId === 'step-1')?.operatorId;
+    const result = applySimulatedEvent(base, event('LATE_SIGN_OFF'));
+    expect(result.activeShift.steps.find((s) => s.stepId === 'step-1')?.operatorId).toBe(before);
+  });  it('SENSOR_SPIKE sets step-1 sensorValue to 96.5', () => {
     const base = loaded();
     const result = applySimulatedEvent(base, event('SENSOR_SPIKE'));
     expect(() => IndustryPresetSchema.parse(result)).not.toThrow();
