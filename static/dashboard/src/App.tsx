@@ -1,35 +1,36 @@
 import { useCallback, useEffect, useState } from 'react';
 import { invoke, MOCK_MODE } from './bridge';
-import type { DashboardState, PresetId, ReadinessReport, SimulatedEvent } from './types';
+import { Checklist } from './components/Checklist';
+import { TelemetryPanel, hbKey } from './components/Charts';
+import { Equipment } from './components/Equipment';
+import { EvidenceInspector, TwgLinkList } from './components/Evidence';
+import { Header } from './components/Header';
+import { Launchpad } from './components/Launchpad';
+import { RovoPanel } from './components/RovoPanel';
+import { Sandbox, sandboxCards, type ActivityEntry, type SandboxCard } from './components/Sandbox';
+import { SwissCheese } from './components/SwissCheese';
+import type { DashboardState, PresetId, ReadinessReport } from './types';
+import { errorMessage, isPresetNotFound, timeStamp } from './util';
 
-const PRESETS: PresetId[] = ['chemical', 'nuclear', 'explosives'];
+type TwgLink = ReadinessReport['twgLinks'][number];
 
-const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
-const isHttpUrl = (url: string): boolean => /^https?:\/\//.test(url);
-
-/** Judge Sandbox events built from the active shift; payload values are demo defaults. */
-function sandboxEvents(state: DashboardState): { label: string; event: SimulatedEvent }[] {
-  const { activeShift, sop } = state.preset;
-  const base = { shiftId: activeShift.shiftId, assetId: activeShift.assetId };
-  const stepId = activeShift.steps[0]?.stepId ?? 'step-1';
-  return [
-    { label: 'Late sign-off (+45 min)', event: { ...base, type: 'LATE_SIGN_OFF', payload: { stepId, lateMinutes: 45 } } },
-    { label: 'Sensor spike (96.5)', event: { ...base, type: 'SENSOR_SPIKE', payload: { stepId, sensorValue: 96.5 } } },
-    {
-      label: 'SOP version bump',
-      event: { ...base, type: 'SOP_VERSION_BUMP', payload: { sopId: sop.sopId, newVersion: '2.2', changedStepIds: [stepId] } },
-    },
-    { label: 'Missed check', event: { ...base, type: 'MISSED_CHECK', payload: { stepId } } },
-  ];
+interface Toast {
+  kind: 'ok' | 'audit' | 'info';
+  title: string;
+  text: string;
 }
 
 export function App() {
   const [state, setState] = useState<DashboardState | null>(null);
   const [report, setReport] = useState<ReadinessReport | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [needsOnboarding, setNeedsOnboarding] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [eventLog, setEventLog] = useState<string[]>([]);
+  const [toast, setToast] = useState<Toast | null>(null);
+  const [log, setLog] = useState<ActivityEntry[]>([]);
+  const [highlight, setHighlight] = useState<string | null>(null);
+  const [inspected, setInspected] = useState<TwgLink | null>(null);
 
   const run = useCallback(async (action: () => Promise<void>) => {
     setBusy(true);
@@ -37,183 +38,154 @@ export function App() {
     try {
       await action();
     } catch (err) {
-      setError(message(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
   }, []);
 
-  const applyState = (next: DashboardState) => {
-    setState(next);
-    setReport(next.lastReadiness);
+  const addLog = (text: string) => setLog((entries) => [...entries, { at: timeStamp(), text }]);
+
+  /** Runs the deterministic readiness check for a shift and shows the result. */
+  const refreshReadiness = async (shiftId: string, assetId: string): Promise<ReadinessReport> => {
+    const next = await invoke('runReadinessCheck', { shiftId, assetId });
+    setReport(next);
+    return next;
   };
 
   useEffect(() => {
-    void run(async () => applyState(await invoke('getDashboardState')));
-  }, [run]);
+    let cancelled = false;
+    void (async () => {
+      try {
+        const initial = await invoke('getDashboardState');
+        if (cancelled) return;
+        setState(initial);
+        setReport(initial.lastReadiness);
+        if (initial.lastReadiness === null) {
+          const { shiftId, assetId } = initial.preset.activeShift;
+          setReport(await invoke('runReadinessCheck', { shiftId, assetId }));
+        }
+      } catch (err) {
+        if (cancelled) return;
+        // A fresh Forge site has no preset yet: that is onboarding, not a failure.
+        if (isPresetNotFound(err)) setNeedsOnboarding(true);
+        else setError(errorMessage(err));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const shift = state?.preset.activeShift;
 
+  const loadPreset = (presetId: PresetId) =>
+    run(async () => {
+      const next = await invoke('loadDemoPreset', { presetId });
+      setState(next);
+      setReport(null);
+      setHighlight(null);
+      setInspected(null);
+      setNeedsOnboarding(false);
+      const { shiftId, assetId, batchName } = next.preset.activeShift;
+      addLog(`Loaded ${presetId} preset: ${batchName} (${shiftId})`);
+      setToast({ kind: 'ok', title: 'Scenario loaded', text: `${batchName} is ready. Readiness check running.` });
+      const result = await refreshReadiness(shiftId, assetId);
+      setToast({ kind: 'ok', title: 'Scenario loaded', text: `${batchName}: readiness check returned ${result.status.replace('_', ' ')}.` });
+    });
+
+  const runReadiness = () =>
+    run(async () => {
+      if (!shift) return;
+      const result = await refreshReadiness(shift.shiftId, shift.assetId);
+      setToast({ kind: 'info', title: 'Readiness check complete', text: `Result: ${result.status.replace('_', ' ')}. The supervisor decides.` });
+    });
+
+  const runAudit = () =>
+    run(async () => {
+      if (!shift) return;
+      const res = await invoke('triggerHeartbeatAudit', { assetId: shift.assetId });
+      const next = await invoke('getDashboardState');
+      setState(next);
+      setReport((prev) => next.lastReadiness ?? prev);
+      const latest = next.preset.heartbeats[next.preset.heartbeats.length - 1];
+      setHighlight(latest ? hbKey(latest) : null);
+      addLog(`Heartbeat audit: ${res.message}`);
+      setToast({ kind: 'audit', title: 'Heartbeat audit complete', text: res.message });
+    });
+
+  const inject = (card: SandboxCard) =>
+    run(async () => {
+      const next = await invoke('injectSimulatedEvent', { event: card.event });
+      setState(next);
+      setReport(next.lastReadiness);
+      addLog(`${card.title} (${card.event.type}) on ${card.event.shiftId}`);
+      setToast({ kind: 'ok', title: `${card.title} injected`, text: 'Re-running the readiness check.' });
+      const result = await refreshReadiness(next.preset.activeShift.shiftId, next.preset.activeShift.assetId);
+      setToast({ kind: 'ok', title: `${card.title} injected`, text: `Readiness check now shows ${result.status.replace('_', ' ')}.` });
+    });
+
+  const signOff = (stepId: string, operatorId: string, sensorValue: number | null) =>
+    run(async () => {
+      if (!shift) return;
+      const updated = await invoke('logStepCheck', { shiftId: shift.shiftId, stepId, operatorId, sensorValue });
+      setState((cur) => (cur ? { ...cur, preset: { ...cur.preset, activeShift: updated } } : cur));
+      addLog(`Step ${stepId} signed off by ${operatorId}`);
+      setToast({ kind: 'ok', title: `Step ${stepId} signed off`, text: `Recorded for ${operatorId}.` });
+      await refreshReadiness(updated.shiftId, updated.assetId);
+    });
+
+  const closeInspector = useCallback(() => setInspected(null), []);
+  const links = report?.twgLinks ?? state?.preset.twgLinks ?? [];
+
   return (
-    <main className="app">
-      <header>
-        <h1>SafeRange Control Dashboard</h1>
-        <p className="tagline">Catch the drift before the layers align.</p>
-        {MOCK_MODE && <p className="chip">Mock mode: fixture data</p>}
-      </header>
-
-      {error && (
-        <div role="alert" className="banner">
-          <strong>Request failed:</strong> {error}
-        </div>
-      )}
-      {notice && <p role="status">{notice}</p>}
-      {!state && !error && <p>Loading dashboardï¿½</p>}
-
-      <section aria-labelledby="preset-h">
-        <h2 id="preset-h">Demo Preset Switcher</h2>
-        <div className="row">
-          {PRESETS.map((id) => (
-            <button
-              key={id}
-              disabled={busy}
-              aria-pressed={state?.preset.presetId === id}
-              onClick={() => void run(async () => applyState(await invoke('loadDemoPreset', { presetId: id })))}
-            >
-              {id}
-            </button>
-          ))}
-        </div>
-      </section>
-      {error && error.includes('PRESET_NOT_FOUND') && (
-        <p role="note">Select an industry preset above to initialize Forge Storage.</p>
-      )}
-
-      {state && shift && (
-        <>
-          <section aria-labelledby="shift-h">
-            <h2 id="shift-h">Active Shift</h2>
-            <p>
-              <strong>{shift.batchName}</strong> ï¿½ {shift.shiftId} ï¿½ stage {shift.stage} ï¿½ SOP {shift.sopId} v{shift.sopVersionUsed}
-              {' '}(latest approved v{state.preset.sop.latestApprovedVersion})
-            </p>
-            <ul aria-label="Shift checklist">
-              {shift.steps.map((step) => (
-                <li key={step.stepId}>
-                  {step.completedAtIso ? '\u2714' : '\u25CB'} {step.stepId}: {step.completedAtIso ? `signed off ${step.completedAtIso}` : `due ${step.scheduledAtIso}`}
-                </li>
-              ))}
-            </ul>
-          </section>
-
-          <section aria-labelledby="assets-h">
-            <h2 id="assets-h">Equipment Status</h2>
-            <ul aria-label="Equipment">
-              {state.preset.assets.map((asset) => (
-                <li key={asset.assetId}>
-                  {asset.name} <span className={`pill state-${asset.operationalState}`}>{asset.operationalState}</span>
-                  {' '}ï¿½ open issues: {asset.openMaintenanceIssueKeys.length}
-                </li>
-              ))}
-            </ul>
-          </section>
-
-          <section aria-labelledby="hb-h">
-            <h2 id="hb-h">Recent Heartbeats</h2>
-            <table>
-              <thead>
-                <tr><th>Date</th><th>Shift</th><th>Late (min)</th><th>Missing steps</th><th>Max sensor</th><th>Audit</th></tr>
-              </thead>
-              <tbody>
-                {state.preset.heartbeats.slice(-6).map((hb) => (
-                  <tr key={`${hb.dateIso}-${hb.shiftId}`}>
-                    <td>{hb.dateIso}</td><td>{hb.shiftId}</td><td>{hb.lateMinutes}</td>
-                    <td>{hb.missingStepIds.length}</td><td>{hb.maxSensorReading} / {hb.sensorUpperLimit}</td><td>{hb.auditStatus}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            <button
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  const res = await invoke('triggerHeartbeatAudit', { assetId: shift.assetId });
-                  setNotice(res.message);
-                })
-              }
-            >
-              Run Heartbeat Audit
-            </button>
-          </section>
-
-          <section aria-labelledby="rc-h">
-            <h2 id="rc-h">Readiness Check</h2>
-            <button
-              disabled={busy}
-              onClick={() =>
-                void run(async () => setReport(await invoke('runReadinessCheck', { shiftId: shift.shiftId, assetId: shift.assetId })))
-              }
-            >
-              Run Readiness Check
-            </button>
-            {report ? (
-              <article className="card" aria-label="Readiness result">
-                <p>
-                  <span data-testid="readiness-badge" className={`badge status-${report.status}`}>{report.status}</span>
-                  {' '}evaluated {report.evaluatedAtIso}
-                </p>
-                <ul aria-label="Evidence">
-                  {report.checks.map((check) => (
-                    <li key={check.code}>
-                      <span className={`pill check-${check.status}`}>{check.status}</span> <strong>{check.code}</strong>: {check.summary}
-                    </li>
-                  ))}
-                </ul>
-                <h3>TWG links</h3>
-                <ul aria-label="TWG links">
-                  {report.twgLinks.map((link) => (
-                    <li key={`${link.targetType}-${link.targetId}`}>
-                      {link.targetType}:{' '}
-                      {isHttpUrl(link.url) ? <a href={link.url} target="_blank" rel="noreferrer">{link.title}</a> : <span>{link.title} ({link.url})</span>}
-                    </li>
-                  ))}
-                </ul>
-                <p className="advisory">Advisory only. The shift supervisor makes the final decision.</p>
-              </article>
-            ) : (
-              <p>No readiness result yet for this state.</p>
-            )}
-          </section>
-
-          <section aria-labelledby="sb-h">
-            <h2 id="sb-h">Judge Sandbox</h2>
-            <div className="row">
-              {sandboxEvents(state).map(({ label, event }) => (
-                <button
-                  key={event.type}
-                  disabled={busy}
-                  onClick={() =>
-                    void run(async () => {
-                      applyState(await invoke('injectSimulatedEvent', { event }));
-                      setEventLog((log) => [...log, `${event.type} on ${event.shiftId}`]);
-                    })
-                  }
-                >
-                  {label}
-                </button>
-              ))}
+    <div className="app">
+      <Header state={state} busy={busy} mock={MOCK_MODE} onPreset={(id) => void loadPreset(id)} onReadiness={() => void runReadiness()} onAudit={() => void runAudit()} />
+      <main className="content">
+        {error && (
+          <div role="alert" className="banner">
+            <strong>Request failed:</strong> {error}
+            <button className="btn-link" onClick={() => setError(null)}>Dismiss</button>
+          </div>
+        )}
+        {toast && (
+          <div role="status" className={`toast toast-${toast.kind}`}>
+            <div>
+              <strong>{toast.title}</strong>
+              <div>{toast.text}</div>
             </div>
-            <ul aria-label="Injected events">
-              {eventLog.map((entry, i) => <li key={`${entry}-${i}`}>{entry}</li>)}
-            </ul>
-          </section>
-
-          <section aria-labelledby="rovo-h">
-            <h2 id="rovo-h">Ask SafeRange</h2>
-            <p>Open the Rovo agent and ask: ï¿½Brief me on {shift.batchName} before handover.ï¿½</p>
-          </section>
-        </>
-      )}
-    </main>
+            <button className="btn-link" aria-label="Dismiss notification" onClick={() => setToast(null)}>Dismiss</button>
+          </div>
+        )}
+        {loading && <p className="muted">Loading dashboard...</p>}
+        {!loading && needsOnboarding && !state && <Launchpad busy={busy} onPick={(id) => void loadPreset(id)} />}
+        {state && shift && (
+          <>
+            <div className="grid-main">
+              <SwissCheese report={report} />
+              <TwgLinkList links={links} onInspect={setInspected} />
+            </div>
+            <TelemetryPanel state={state} highlightKey={highlight} />
+            <div className="grid-two">
+              <Checklist shift={shift} changedStepIds={state.preset.sop.changedStepIds} busy={busy} onSignOff={signOff} />
+              <Equipment assets={state.preset.assets} activeAssetId={shift.assetId} />
+            </div>
+            <div className="grid-two">
+              <Sandbox cards={sandboxCards(state)} log={log} busy={busy} onInject={(c) => void inject(c)} />
+              <RovoPanel
+                batchName={shift.batchName}
+                shiftId={shift.shiftId}
+                onCopied={(ok) =>
+                  setToast(ok ? { kind: 'ok', title: 'Prompt copied', text: 'Paste it into the SafeRange Safety Advisor.' } : { kind: 'info', title: 'Copy blocked', text: 'The prompt is selected. Press Ctrl+C to copy it.' })
+                }
+              />
+            </div>
+          </>
+        )}
+      </main>
+      {inspected && state && <EvidenceInspector link={inspected} preset={state.preset} onClose={closeInspector} />}
+    </div>
   );
 }

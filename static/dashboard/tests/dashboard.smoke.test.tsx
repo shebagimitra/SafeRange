@@ -5,16 +5,38 @@ import * as bridge from '../src/bridge';
 import { App } from '../src/App';
 import { resetMock } from '../src/mockBridge';
 import type { PresetId, ResolverName } from '../src/types';
+import { formatVersion, isDemoUrl } from '../src/util';
 
 let errorSpy: ReturnType<typeof vi.spyOn>;
 let warnSpy: ReturnType<typeof vi.spyOn>;
 
-// What each seed's active shift looks like on screen: preset id -> batch name, shift id, linked asset id.
-const PRESETS: { id: PresetId; batch: string; shiftId: string; assetId: string }[] = [
-  { id: 'chemical', batch: 'Water Distillation Trainer Run 107', shiftId: 'CHEM-107', assetId: 'CHEM-SKID-01' },
-  { id: 'nuclear', batch: 'Secondary-Side Training Bench Session 207', shiftId: 'NUC-207', assetId: 'NUC-BENCH-01' },
-  { id: 'explosives', batch: 'Inert Sample Handover Exercise 307', shiftId: 'ENG-307', assetId: 'ENG-CAB-01' },
+// What each seed's active shift looks like on screen.
+const PRESETS: { id: PresetId; label: string; card: string; batch: string; shiftId: string; assetId: string }[] = [
+  { id: 'chemical', label: 'Chemical', card: 'Chemical Plant', batch: 'Water Distillation Trainer Run 107', shiftId: 'CHEM-107', assetId: 'CHEM-SKID-01' },
+  { id: 'nuclear', label: 'Nuclear', card: 'Nuclear Station', batch: 'Secondary-Side Training Bench Session 207', shiftId: 'NUC-207', assetId: 'NUC-BENCH-01' },
+  { id: 'explosives', label: 'Explosives', card: 'Explosives Facility', batch: 'Inert Sample Handover Exercise 307', shiftId: 'ENG-307', assetId: 'ENG-CAB-01' },
 ];
+
+/** Wraps the real mock bridge so single resolvers can be overridden or observed. */
+function spyBridge(override: Partial<Record<ResolverName, (payload?: unknown) => Promise<unknown>>> = {}) {
+  const real = bridge.invoke;
+  const calls: ResolverName[] = [];
+  vi.spyOn(bridge, 'invoke').mockImplementation(((name: ResolverName, payload?: unknown) => {
+    calls.push(name);
+    const hook = override[name];
+    return hook ? hook(payload) : real(name, payload as never);
+  }) as typeof bridge.invoke);
+  return calls;
+}
+
+const freshSite = () =>
+  spyBridge({ getDashboardState: () => Promise.reject(new Error('[C8:load-preset] PRESET_NOT_FOUND')) });
+
+/** Waits until the dashboard is loaded and the auto-run readiness check has produced a verdict. */
+const ready = async () => {
+  await screen.findByRole('list', { name: 'Shift checklist' });
+  await waitFor(() => expect(screen.getByTestId('readiness-badge')).not.toHaveTextContent('NOT RUN'));
+};
 
 beforeEach(() => {
   resetMock();
@@ -25,57 +47,241 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
-describe('dashboard (mock mode)', () => {
-  it('renders the chemical seed, runs the readiness check, shows HOLD + evidence, with no console errors', async () => {
-    const user = userEvent.setup();
-    render(<App />);
-    expect(await screen.findByRole('list', { name: 'Shift checklist' })).toBeInTheDocument();
-    expect(screen.getAllByText(/Water Distillation Trainer Run 107/).length).toBeGreaterThan(0);
-    expect(screen.getByText(/Water Distillation Trainer 01/)).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Demo Preset Switcher' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Judge Sandbox' })).toBeInTheDocument();
-    expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(7);
-    await user.click(screen.getByRole('button', { name: 'Run Readiness Check' }));
-    expect(await screen.findByTestId('readiness-badge')).toHaveTextContent('HOLD');
-    expect(within(screen.getByRole('list', { name: 'Evidence' })).getAllByRole('listitem')).toHaveLength(4);
-    expect(within(screen.getByRole('list', { name: 'TWG links' })).getAllByRole('listitem').length).toBeGreaterThan(0);
-    expect(document.body.textContent).not.toMatch(/AI clearance/i);
-    await user.click(screen.getByRole('button', { name: 'Sensor spike (96.5)' }));
-    expect(await screen.findByText(/SENSOR_SPIKE on CHEM-107/)).toBeInTheDocument();
-    expect(errorSpy).not.toHaveBeenCalled();
-    expect(warnSpy).not.toHaveBeenCalled();
+describe('helpers', () => {
+  it('normalizes versions to a single leading v', () => {
+    expect(formatVersion('v2.0')).toBe('v2.0');
+    expect(formatVersion('vv2.0')).toBe('v2.0');
+    expect(formatVersion('2.0')).toBe('v2.0');
+    expect(formatVersion('V2.1')).toBe('v2.1');
   });
+  it('recognizes only the demo host as a placeholder', () => {
+    expect(isDemoUrl('https://saferange-demo.atlassian.net/browse/X-1')).toBe(true);
+    expect(isDemoUrl('https://acme.atlassian.net/browse/X-1')).toBe(false);
+    expect(isDemoUrl('not a url')).toBe(false);
+  });
+});
 
-  it('Late sign-off button succeeds cleanly (no banner, no console errors/warnings)', async () => {
+describe('first-run onboarding', () => {
+  it('shows the Scenario Launchpad (no red banner) on PRESET_NOT_FOUND, then loads a clicked preset', async () => {
     const user = userEvent.setup();
+    freshSite();
     render(<App />);
-    await screen.findByRole('list', { name: 'Shift checklist' });
-    await user.click(screen.getByRole('button', { name: 'Late sign-off (+45 min)' }));
-    expect(await screen.findByText(/LATE_SIGN_OFF on CHEM-107/)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Industry Scenario Launchpad' })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(/PRESET_NOT_FOUND/)).not.toBeInTheDocument();
+    for (const preset of PRESETS) expect(screen.getByRole('button', { name: preset.card })).toBeEnabled();
+    expect(screen.queryByRole('list', { name: 'Shift checklist' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Nuclear Station' }));
+    await ready();
+    expect(screen.getByRole('button', { name: 'Nuclear', pressed: true })).toBeInTheDocument();
+    expect(screen.getAllByText(/Secondary-Side Training Bench Session 207/).length).toBeGreaterThan(0);
+    expect(screen.queryByRole('heading', { name: 'Industry Scenario Launchpad' })).not.toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(errorSpy).not.toHaveBeenCalled();
     expect(warnSpy).not.toHaveBeenCalled();
   });
-  it('switches chemical -> nuclear -> explosives -> chemical, each with its own shift and a HOLD readiness check', async () => {
+
+  it('keeps a loud red banner for any other bridge error on initial load', async () => {
+    spyBridge({ getDashboardState: () => Promise.reject(new Error('bridge down')) });
+    render(<App />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('bridge down');
+    expect(screen.queryByRole('heading', { name: 'Industry Scenario Launchpad' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the banner (and the dashboard) when a preset load fails later', async () => {
+    const user = userEvent.setup();
+    spyBridge({ loadDemoPreset: () => Promise.reject(new Error('seed store offline')) });
+    render(<App />);
+    await ready();
+    await user.click(screen.getByRole('button', { name: 'Nuclear' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/seed store offline/);
+    expect(screen.getByRole('list', { name: 'Shift checklist' })).toBeInTheDocument();
+  });
+});
+
+describe('dashboard (mock mode)', () => {
+  it('auto-runs the readiness check: HOLD verdict, four Swiss cheese layers, advisory footer, clean text', async () => {
+    render(<App />);
+    await ready();
+    expect(screen.getByTestId('readiness-badge')).toHaveTextContent('HOLD');
+    for (const code of ['ASSET', 'SOP', 'DRIFT', 'TWG']) expect(screen.getByTestId(`layer-${code}`)).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: /Safety barrier diagram\. Verdict HOLD/ })).toBeInTheDocument();
+    expect(within(screen.getByRole('list', { name: 'Evidence' })).getAllByRole('listitem')).toHaveLength(4);
+    for (const name of ['Equipment & Calibration', 'SOP Revision Match', 'Drift Trend', 'Linked Evidence (TWG)']) {
+      expect(within(screen.getByRole('list', { name: 'Evidence' })).getByText(name)).toBeInTheDocument();
+    }
+    expect(document.body.textContent).toContain('Advisory only \u2014 a human shift supervisor makes the final decision.');
+    expect(document.body.textContent).not.toMatch(/AI clearance/i);
+    expect(document.body.textContent).not.toContain('\u00ef\u00bf\u00bd');
+    expect(document.body.textContent).not.toContain('\ufffd');
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('shows one leading v on SOP versions and flags the revision gap', async () => {
+    render(<App />);
+    await ready();
+    const badge = screen.getByTestId('sop-badge');
+    expect(badge).toHaveClass('gap');
+    expect(badge.textContent).toMatch(/v2\.0/);
+    expect(document.body.textContent).not.toMatch(/vv\d/i);
+  });
+
+  it('draws the lateness chart with 15 and 45 minute reference lines and a collapsible exact table', async () => {
     const user = userEvent.setup();
     render(<App />);
-    await screen.findByRole('list', { name: 'Shift checklist' });
-    expect(screen.getByRole('button', { name: 'chemical', pressed: true })).toBeInTheDocument();
+    await ready();
+    expect(screen.getByTestId('ref-warn')).toBeInTheDocument();
+    expect(screen.getByTestId('ref-crit')).toBeInTheDocument();
+    expect(screen.getByText('15 min Drift Warning')).toBeInTheDocument();
+    expect(screen.getByText('45 min Drift Critical')).toBeInTheDocument();
+    expect(within(screen.getByRole('list', { name: 'Peak sensor readings' })).getAllByRole('listitem').length).toBeGreaterThan(0);
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Show exact numbers' }));
+    expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(7);
+  });
+
+  it('switches chemical -> nuclear -> explosives -> chemical with live readiness and zero console noise', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    expect(screen.getByRole('button', { name: 'Chemical', pressed: true })).toBeInTheDocument();
     for (const preset of [...PRESETS.slice(1), PRESETS[0]!]) {
-      await user.click(screen.getByRole('button', { name: preset.id }));
-      expect(await screen.findByRole('button', { name: preset.id, pressed: true })).toBeInTheDocument();
-      await waitFor(() => expect(screen.getAllByText(new RegExp(preset.batch)).length).toBeGreaterThan(0));
-      expect(screen.getByText(new RegExp(preset.shiftId))).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: preset.label }));
+      expect(await screen.findByRole('button', { name: preset.label, pressed: true })).toBeInTheDocument();
+      await waitFor(() => expect(screen.getByTestId('active-batch')).toHaveTextContent(preset.batch));
+      // Readiness runs by itself after the preset loads.
+      await waitFor(() => expect(screen.getByTestId('readiness-badge')).toHaveTextContent('HOLD'));
+      expect(screen.getByTestId('active-batch')).toHaveTextContent(preset.shiftId);
       expect(within(screen.getByRole('list', { name: 'Equipment' })).getAllByRole('listitem')).toHaveLength(3);
       expect(within(screen.getByRole('list', { name: 'Shift checklist' })).getAllByRole('listitem')).toHaveLength(4);
-      expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(7);
-      expect(screen.getByText('No readiness result yet for this state.')).toBeInTheDocument();
-      await user.click(screen.getByRole('button', { name: 'Run Readiness Check' }));
-      expect(await screen.findByTestId('readiness-badge')).toHaveTextContent('HOLD');
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     }
     expect(errorSpy).not.toHaveBeenCalled();
     expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('signs off a step through logStepCheck and updates checklist and progress live', async () => {
+    const user = userEvent.setup();
+    const calls = spyBridge();
+    render(<App />);
+    await ready();
+    const bar = screen.getByRole('progressbar', { name: 'Shift progress' });
+    expect(bar).toHaveAttribute('aria-valuenow', '0');
+    await user.click(screen.getByRole('button', { name: 'Sign off step C1' }));
+    await user.click(screen.getByRole('button', { name: 'Sign Off Step' }));
+    expect(await screen.findByText('Operator ID is required.')).toBeInTheDocument();
+    await user.type(screen.getByLabelText('Operator ID'), 'op-17');
+    await user.type(screen.getByLabelText('Sensor reading (optional)'), '21.5');
+    await user.click(screen.getByRole('button', { name: 'Sign Off Step' }));
+    await waitFor(() => expect(screen.getByRole('progressbar', { name: 'Shift progress' })).toHaveAttribute('aria-valuenow', '25'));
+    expect(calls).toContain('logStepCheck');
+    expect(screen.queryByRole('button', { name: 'Sign off step C1' })).not.toBeInTheDocument();
+    const item = within(screen.getByRole('list', { name: 'Shift checklist' })).getAllByRole('listitem')[0]!;
+    expect(item).toHaveTextContent('Signed off');
+    expect(item).toHaveTextContent('op-17');
+    expect(item).toHaveTextContent('sensor 21.5');
+    expect(screen.getByText('1 of 4 signed off')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('Late Sign-Off in the Judge Sandbox succeeds cleanly and refreshes readiness', async () => {
+    const user = userEvent.setup();
+    const calls = spyBridge();
+    render(<App />);
+    await ready();
+    const before = calls.filter((c) => c === 'runReadinessCheck').length;
+    await user.click(screen.getByRole('button', { name: /Late Sign-Off \+45m/ }));
+    expect(await screen.findByText(/LATE_SIGN_OFF\) on CHEM-107/)).toBeInTheDocument();
+    await waitFor(() => expect(calls.filter((c) => c === 'runReadinessCheck').length).toBeGreaterThan(before));
+    expect(screen.getByTestId('readiness-badge')).toHaveTextContent('HOLD');
+    expect(screen.getByRole('status')).toHaveTextContent(/Late Sign-Off \+45m injected/);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('offers all four fault cards, and each one injects without error', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    for (const title of ['Late Sign-Off +45m', 'Sensor Spike 96.5', 'SOP Revision Bump', 'Missed Safety Check']) {
+      await user.click(screen.getByRole('button', { name: new RegExp(title.replace(/[.+]/g, '\\$&')) }));
+      await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(new RegExp(`${title.replace(/[.+]/g, '\\$&')} injected`)));
+      await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(/Readiness check now shows/));
+    }
+    expect(within(screen.getByRole('list', { name: 'Activity log' })).getAllByRole('listitem')).toHaveLength(4);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it('Run Heartbeat Audit shows a confirmation and highlights the heartbeat row', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    await user.click(screen.getByRole('button', { name: 'Run Heartbeat Audit' }));
+    const toast = await screen.findByText('Heartbeat audit complete');
+    expect(toast.closest('[role="status"]')).toHaveTextContent(/CHEM-SKID-01/);
+    await user.click(screen.getByRole('button', { name: 'Show exact numbers' }));
+    expect(document.querySelectorAll('tr[data-highlight="true"]')).toHaveLength(1);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('opens the in-app Evidence Inspector for demo links instead of navigating', async () => {
+    const user = userEvent.setup();
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    render(<App />);
+    await ready();
+    const list = screen.getByRole('list', { name: 'TWG links' });
+    const demoLinks = within(list).getAllByRole('link').filter((a) => isDemoUrl(a.getAttribute('href') ?? ''));
+    expect(demoLinks.length).toBeGreaterThan(0);
+    for (const link of demoLinks) expect(link).not.toHaveAttribute('target');
+    await user.click(demoLinks[0]!);
+    const dialog = await screen.findByRole('dialog', { name: 'Evidence & SOP Inspector' });
+    expect(dialog).toHaveTextContent('Demo Preview (live Confluence/Jira links connect in Phase P6)');
+    expect(open).not.toHaveBeenCalled();
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  });
+
+  it('shows the SOP revision diff for a Confluence SOP link', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    const sopTag = screen.getByText('Confluence SOP');
+    await user.click(within(sopTag.parentElement as HTMLElement).getByRole('link'));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByTestId('used-version')).toHaveTextContent('v2.0');
+    expect(within(dialog).getByTestId('latest-version')).toHaveTextContent('v2.1');
+    expect(within(dialog).getByRole('list', { name: 'Affected steps' })).toHaveTextContent('C2');
+  });
+
+  it('keeps real https links as normal new-tab anchors', async () => {
+    const real = bridge.invoke;
+    spyBridge({
+      runReadinessCheck: async (payload) => {
+        const report = (await real('runReadinessCheck', payload as never)) as { twgLinks: Record<string, string>[] };
+        return { ...report, twgLinks: [{ sourceAssetId: 'CHEM-SKID-01', targetType: 'JIRA_ISSUE', targetId: 'OPS-1', title: 'Real ticket', url: 'https://acme.atlassian.net/browse/OPS-1' }] };
+      },
+    });
+    render(<App />);
+    await ready();
+    const link = await screen.findByRole('link', { name: 'Real ticket' });
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', expect.stringContaining('noreferrer'));
+  });
+
+  it('copies the Rovo prompt with the active shift name and id', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    expect(screen.getByRole('textbox', { name: 'Rovo prompt' })).toHaveValue('Brief me on Water Distillation Trainer Run 107 (CHEM-107) before handover.');
+    await user.click(screen.getByRole('button', { name: 'Copy Prompt' }));
+    expect(await navigator.clipboard.readText()).toBe('Brief me on Water Distillation Trainer Run 107 (CHEM-107) before handover.');
+    expect(await screen.findByText('Prompt copied')).toBeInTheDocument();
   });
 
   it('answers every resolver for every preset, including the typed logStepCheck', async () => {
@@ -99,48 +305,4 @@ describe('dashboard (mock mode)', () => {
     expect(errorSpy).not.toHaveBeenCalled();
     expect(warnSpy).not.toHaveBeenCalled();
   });
-
-  it('shows a loud error banner when a resolver rejects', async () => {
-    const user = userEvent.setup();
-    const real = bridge.invoke;
-    vi.spyOn(bridge, 'invoke').mockImplementation(((name: ResolverName, payload?: unknown) => {
-      if (name === 'loadDemoPreset') return Promise.reject(new Error('seed store offline'));
-      return real(name, payload as never);
-    }) as typeof bridge.invoke);
-    render(<App />);
-    await screen.findByRole('list', { name: 'Shift checklist' });
-    await user.click(screen.getByRole('button', { name: 'nuclear' }));
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent(/seed store offline/);
-    expect(screen.getByRole('list', { name: 'Shift checklist' })).toBeInTheDocument();
-  });
-
-  it('shows a banner (not a blank screen) when the initial load rejects', async () => {
-    vi.spyOn(bridge, 'invoke').mockRejectedValue(new Error('bridge down'));
-    render(<App />);
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('bridge down'));
-  });
-
-  it('recovers from a fresh Forge site (PRESET_NOT_FOUND) by initializing storage via a preset button', async () => {
-    const user = userEvent.setup();
-    const real = bridge.invoke;
-    vi.spyOn(bridge, 'invoke').mockImplementation(((name: ResolverName, payload?: unknown) => {
-      if (name === 'getDashboardState') return Promise.reject(new Error('[C8:load-preset] PRESET_NOT_FOUND'));
-      return real(name, payload as never);
-    }) as typeof bridge.invoke);
-    render(<App />);
-    expect(await screen.findByRole('alert')).toHaveTextContent(/PRESET_NOT_FOUND/);
-    expect(screen.getByText(/Select an industry preset above to initialize Forge Storage/)).toBeInTheDocument();
-    for (const preset of PRESETS) {
-      expect(screen.getByRole('button', { name: preset.id })).toBeEnabled();
-    }
-    expect(screen.queryByRole('list', { name: 'Shift checklist' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'nuclear' }));
-    expect(await screen.findByRole('list', { name: 'Shift checklist' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'nuclear', pressed: true })).toBeInTheDocument();
-    expect(screen.getAllByText(/Secondary-Side Training Bench Session 207/).length).toBeGreaterThan(0);
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    expect(screen.queryByText(/Select an industry preset above/)).not.toBeInTheDocument();
-    expect(errorSpy).not.toHaveBeenCalled();
-    expect(warnSpy).not.toHaveBeenCalled();
-  });});
+});
