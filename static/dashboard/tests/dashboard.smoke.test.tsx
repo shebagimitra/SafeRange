@@ -120,4 +120,27 @@ describe('dashboard (mock mode)', () => {
     render(<App />);
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('bridge down'));
   });
-});
+
+  it('recovers from a fresh Forge site (PRESET_NOT_FOUND) by initializing storage via a preset button', async () => {
+    const user = userEvent.setup();
+    const real = bridge.invoke;
+    vi.spyOn(bridge, 'invoke').mockImplementation(((name: ResolverName, payload?: unknown) => {
+      if (name === 'getDashboardState') return Promise.reject(new Error('[C8:load-preset] PRESET_NOT_FOUND'));
+      return real(name, payload as never);
+    }) as typeof bridge.invoke);
+    render(<App />);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/PRESET_NOT_FOUND/);
+    expect(screen.getByText(/Select an industry preset above to initialize Forge Storage/)).toBeInTheDocument();
+    for (const preset of PRESETS) {
+      expect(screen.getByRole('button', { name: preset.id })).toBeEnabled();
+    }
+    expect(screen.queryByRole('list', { name: 'Shift checklist' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'nuclear' }));
+    expect(await screen.findByRole('list', { name: 'Shift checklist' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'nuclear', pressed: true })).toBeInTheDocument();
+    expect(screen.getAllByText(/Secondary-Side Training Bench Session 207/).length).toBeGreaterThan(0);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Select an industry preset above/)).not.toBeInTheDocument();
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+  });});

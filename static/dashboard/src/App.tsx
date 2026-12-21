@@ -70,24 +70,27 @@ export function App() {
       {notice && <p role="status">{notice}</p>}
       {!state && !error && <p>Loading dashboardï¿½</p>}
 
+      <section aria-labelledby="preset-h">
+        <h2 id="preset-h">Demo Preset Switcher</h2>
+        <div className="row">
+          {PRESETS.map((id) => (
+            <button
+              key={id}
+              disabled={busy}
+              aria-pressed={state?.preset.presetId === id}
+              onClick={() => void run(async () => applyState(await invoke('loadDemoPreset', { presetId: id })))}
+            >
+              {id}
+            </button>
+          ))}
+        </div>
+      </section>
+      {error && error.includes('PRESET_NOT_FOUND') && (
+        <p role="note">Select an industry preset above to initialize Forge Storage.</p>
+      )}
+
       {state && shift && (
         <>
-          <section aria-labelledby="preset-h">
-            <h2 id="preset-h">Demo Preset Switcher</h2>
-            <div className="row">
-              {PRESETS.map((id) => (
-                <button
-                  key={id}
-                  disabled={busy}
-                  aria-pressed={state.preset.presetId === id}
-                  onClick={() => void run(async () => applyState(await invoke('loadDemoPreset', { presetId: id })))}
-                >
-                  {id}
-                </button>
-              ))}
-            </div>
-          </section>
-
           <section aria-labelledby="shift-h">
             <h2 id="shift-h">Active Shift</h2>
             <p>
