@@ -1,0 +1,25 @@
+:root { font-family: system-ui, sans-serif; color: #172b4d; background: #fafbfc; }
+body { margin: 0; }
+.app { max-width: 880px; margin: 0 auto; padding: 16px 20px 48px; }
+h1 { margin-bottom: 0; }
+h2 { margin-top: 28px; border-bottom: 1px solid #dfe1e6; padding-bottom: 4px; font-size: 1.1rem; }
+.tagline { margin-top: 2px; color: #5e6c84; }
+.chip { display: inline-block; background: #eae6ff; padding: 2px 8px; border-radius: 10px; font-size: 0.8rem; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+button { padding: 6px 12px; border: 1px solid #c1c7d0; border-radius: 4px; background: #fff; cursor: pointer; }
+button[aria-pressed='true'] { background: #0052cc; color: #fff; border-color: #0052cc; }
+button:disabled { opacity: 0.6; cursor: wait; }
+table { border-collapse: collapse; width: 100%; margin-bottom: 8px; }
+th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid #ebecf0; font-size: 0.9rem; }
+.banner { background: #ffebe6; border: 1px solid #de350b; padding: 8px 12px; border-radius: 4px; margin: 12px 0; }
+.card { border: 1px solid #dfe1e6; background: #fff; border-radius: 6px; padding: 12px 16px; margin-top: 12px; }
+.badge { font-weight: 700; padding: 2px 10px; border-radius: 4px; color: #fff; }
+.status-PASS { background: #36b37e; }
+.status-REVIEW_REQUIRED { background: #ff991f; }
+.status-HOLD { background: #de350b; }
+.pill { font-size: 0.75rem; padding: 1px 6px; border-radius: 8px; background: #ebecf0; }
+.check-FAIL, .state-OUT_OF_SERVICE { background: #ffbdad; }
+.check-WARN, .state-DEGRADED, .state-MAINTENANCE_OPEN { background: #fff0b3; }
+.check-PASS, .state-OPERATIONAL { background: #abf5d1; }
+.advisory { color: #5e6c84; font-size: 0.85rem; }
+
