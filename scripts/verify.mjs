@@ -39,13 +39,15 @@ function hasTests(directory) {
 const tsc = packageFile('typescript', 'bin/tsc');
 const eslint = packageFile('eslint', 'bin/eslint.js');
 const vitest = packageFile('vitest', 'vitest.mjs');
-const gitleaks = executable('gitleaks');
+// Prefer the checksum-verified project-local binary (tools/gitleaks/, git-ignored), else gitleaks on PATH.
+const localGitleaks = join('tools', 'gitleaks', process.platform === 'win32' ? 'gitleaks.exe' : 'gitleaks');
+const gitleaks = existsSync(localGitleaks) ? localGitleaks : executable('gitleaks');
 const eslintConfigs = ['eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs', 'eslint.config.ts', 'eslint.config.mts', 'eslint.config.cts'];
 const checks = [
   { name: 'TypeScript', missing: [!tsc && 'local typescript package', !existsSync('tsconfig.json') && 'tsconfig.json'], command: process.execPath, args: [tsc, '--noEmit'] },
-  { name: 'ESLint', missing: [!eslint && 'local eslint package', !eslintConfigs.some(existsSync) && 'ESLint flat config'], command: process.execPath, args: [eslint, 'src', 'tests'] },
+  { name: 'ESLint', missing: [!eslint && 'local eslint package', !eslintConfigs.some(existsSync) && 'ESLint flat config'], command: process.execPath, args: [eslint, '--max-warnings', '0', 'src', 'tests'] },
   { name: 'Headers and docstrings', missing: [!existsSync('scripts/check-headers.mjs') && 'scripts/check-headers.mjs'], command: process.execPath, args: ['scripts/check-headers.mjs'] },
-  { name: 'Gitleaks', missing: [!gitleaks && 'gitleaks executable on PATH'], command: gitleaks, args: ['detect', '--no-git', '--source', '.', '--redact'] },
+  { name: 'Gitleaks', missing: [!gitleaks && 'gitleaks executable on PATH'], command: gitleaks, args: ['dir', '.', '--config', '.gitleaks.toml', '--redact', '--no-banner', '--verbose'] },
   { name: 'Vitest', missing: [!vitest && 'local vitest package', !hasTests('tests') && 'test files under tests/'], command: process.execPath, args: [vitest, 'run'] },
 ];
 

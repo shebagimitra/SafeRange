@@ -1,0 +1,29 @@
+{
+  "shiftId": "FIXTURE:SHIFT-403",
+  "assetId": "FIXTURE:ASSET-RB-01",
+  "evaluatedAtIso": "2026-12-20T05:45:00Z",
+  "status": "HOLD",
+  "checks": [
+    { "code": "ASSET", "status": "WARN", "summary": "FIXTURE:Asset DEGRADED with 1 open maintenance issue" },
+    { "code": "SOP", "status": "FAIL", "summary": "FIXTURE:Revision gap detected: used 2.0, latest 2.1" },
+    { "code": "DRIFT", "status": "WARN", "summary": "FIXTURE:Progressive lateness detected over 3 consecutive shifts" },
+    { "code": "TWG", "status": "WARN", "summary": "FIXTURE:Open JSM incident FIXTURE:MAINT-12 linked to asset" }
+  ],
+  "twgLinks": [
+    {
+      "sourceAssetId": "FIXTURE:ASSET-RB-01",
+      "targetType": "JSM_INCIDENT",
+      "targetId": "FIXTURE:MAINT-12",
+      "title": "FIXTURE:Reactor B condenser fouling",
+      "url": "FIXTURE:https://example.atlassian.net/browse/MAINT-12"
+    },
+    {
+      "sourceAssetId": "FIXTURE:ASSET-RB-01",
+      "targetType": "CONFLUENCE_SOP",
+      "targetId": "FIXTURE:SOP-403",
+      "title": "FIXTURE:TCP Distillation SOP",
+      "url": "FIXTURE:https://example.atlassian.net/wiki/spaces/SAFE/pages/403"
+    }
+  ],
+  "humanActionRequired": true
+}

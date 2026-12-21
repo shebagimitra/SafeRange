@@ -1,0 +1,16 @@
+[
+  {
+    "sourceAssetId": "FIXTURE:ASSET-RB-01",
+    "targetType": "JSM_INCIDENT",
+    "targetId": "FIXTURE:MAINT-12",
+    "title": "FIXTURE:Reactor B condenser fouling",
+    "url": "FIXTURE:https://example.atlassian.net/browse/MAINT-12"
+  },
+  {
+    "sourceAssetId": "FIXTURE:ASSET-RB-01",
+    "targetType": "CONFLUENCE_SOP",
+    "targetId": "FIXTURE:SOP-403",
+    "title": "FIXTURE:TCP Distillation SOP",
+    "url": "FIXTURE:https://example.atlassian.net/wiki/spaces/SAFE/pages/403"
+  }
+]

@@ -1,0 +1,7 @@
+{
+  "sopId": "FIXTURE:SOP-403",
+  "title": "FIXTURE:TCP Distillation SOP",
+  "latestApprovedVersion": "2.1",
+  "requiredStepIds": ["step-1", "step-2"],
+  "changedStepIds": ["step-2"]
+}

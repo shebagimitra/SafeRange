@@ -1,0 +1,11 @@
+{
+  "waiverId": "FIXTURE:WVR-01",
+  "shiftId": "FIXTURE:SHIFT-403",
+  "stepId": "step-2",
+  "requestedBy": "FIXTURE:op-1",
+  "approvedBy": "FIXTURE:safety-officer-1",
+  "reason": "FIXTURE:Sampling port blocked; manual sample taken under supervision",
+  "createdAtIso": "2026-12-20T06:30:00Z",
+  "expiresAtIso": "2026-12-20T14:30:00Z",
+  "status": "APPROVED"
+}

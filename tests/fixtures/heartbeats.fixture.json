@@ -1,0 +1,68 @@
+[
+  {
+    "dateIso": "2026-12-15",
+    "shiftId": "FIXTURE:SHIFT-398",
+    "assetId": "FIXTURE:ASSET-RB-01",
+    "lateMinutes": 0,
+    "missingStepIds": [],
+    "maxSensorReading": 70,
+    "sensorUpperLimit": 100,
+    "activeWaiverCount": 0,
+    "auditStatus": "OK"
+  },
+  {
+    "dateIso": "2026-12-16",
+    "shiftId": "FIXTURE:SHIFT-399",
+    "assetId": "FIXTURE:ASSET-RB-01",
+    "lateMinutes": 0,
+    "missingStepIds": [],
+    "maxSensorReading": 71,
+    "sensorUpperLimit": 100,
+    "activeWaiverCount": 0,
+    "auditStatus": "OK"
+  },
+  {
+    "dateIso": "2026-12-17",
+    "shiftId": "FIXTURE:SHIFT-400",
+    "assetId": "FIXTURE:ASSET-RB-01",
+    "lateMinutes": 0,
+    "missingStepIds": [],
+    "maxSensorReading": 70,
+    "sensorUpperLimit": 100,
+    "activeWaiverCount": 0,
+    "auditStatus": "OK"
+  },
+  {
+    "dateIso": "2026-12-18",
+    "shiftId": "FIXTURE:SHIFT-401",
+    "assetId": "FIXTURE:ASSET-RB-01",
+    "lateMinutes": 15,
+    "missingStepIds": [],
+    "maxSensorReading": 74,
+    "sensorUpperLimit": 100,
+    "activeWaiverCount": 0,
+    "auditStatus": "OK"
+  },
+  {
+    "dateIso": "2026-12-19",
+    "shiftId": "FIXTURE:SHIFT-402",
+    "assetId": "FIXTURE:ASSET-RB-01",
+    "lateMinutes": 25,
+    "missingStepIds": [],
+    "maxSensorReading": 78,
+    "sensorUpperLimit": 100,
+    "activeWaiverCount": 0,
+    "auditStatus": "OK"
+  },
+  {
+    "dateIso": "2026-12-20",
+    "shiftId": "FIXTURE:SHIFT-403",
+    "assetId": "FIXTURE:ASSET-RB-01",
+    "lateMinutes": 40,
+    "missingStepIds": [],
+    "maxSensorReading": 83,
+    "sensorUpperLimit": 100,
+    "activeWaiverCount": 0,
+    "auditStatus": "OK"
+  }
+]

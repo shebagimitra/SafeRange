@@ -1,0 +1,127 @@
+{
+  "presetId": "chemical",
+  "assets": [{
+    "assetId": "FIXTURE:ASSET-RB-01",
+    "name": "FIXTURE:Reactor B",
+    "operationalState": "DEGRADED",
+    "calibrationDueIso": "2027-06-30T00:00:00Z",
+    "openMaintenanceIssueKeys": ["FIXTURE:MAINT-12"]
+  }],
+  "sop": {
+    "sopId": "FIXTURE:SOP-403",
+    "title": "FIXTURE:TCP Distillation SOP",
+    "latestApprovedVersion": "2.1",
+    "requiredStepIds": ["step-1", "step-2"],
+    "changedStepIds": ["step-2"]
+  },
+  "heartbeats": [
+    {
+      "dateIso": "2026-12-15",
+      "shiftId": "FIXTURE:SHIFT-398",
+      "assetId": "FIXTURE:ASSET-RB-01",
+      "lateMinutes": 0,
+      "missingStepIds": [],
+      "maxSensorReading": 70,
+      "sensorUpperLimit": 100,
+      "activeWaiverCount": 0,
+      "auditStatus": "OK"
+    },
+    {
+      "dateIso": "2026-12-16",
+      "shiftId": "FIXTURE:SHIFT-399",
+      "assetId": "FIXTURE:ASSET-RB-01",
+      "lateMinutes": 0,
+      "missingStepIds": [],
+      "maxSensorReading": 71,
+      "sensorUpperLimit": 100,
+      "activeWaiverCount": 0,
+      "auditStatus": "OK"
+    },
+    {
+      "dateIso": "2026-12-17",
+      "shiftId": "FIXTURE:SHIFT-400",
+      "assetId": "FIXTURE:ASSET-RB-01",
+      "lateMinutes": 0,
+      "missingStepIds": [],
+      "maxSensorReading": 70,
+      "sensorUpperLimit": 100,
+      "activeWaiverCount": 0,
+      "auditStatus": "OK"
+    },
+    {
+      "dateIso": "2026-12-18",
+      "shiftId": "FIXTURE:SHIFT-401",
+      "assetId": "FIXTURE:ASSET-RB-01",
+      "lateMinutes": 15,
+      "missingStepIds": [],
+      "maxSensorReading": 74,
+      "sensorUpperLimit": 100,
+      "activeWaiverCount": 0,
+      "auditStatus": "OK"
+    },
+    {
+      "dateIso": "2026-12-19",
+      "shiftId": "FIXTURE:SHIFT-402",
+      "assetId": "FIXTURE:ASSET-RB-01",
+      "lateMinutes": 25,
+      "missingStepIds": [],
+      "maxSensorReading": 78,
+      "sensorUpperLimit": 100,
+      "activeWaiverCount": 0,
+      "auditStatus": "OK"
+    },
+    {
+      "dateIso": "2026-12-20",
+      "shiftId": "FIXTURE:SHIFT-403",
+      "assetId": "FIXTURE:ASSET-RB-01",
+      "lateMinutes": 40,
+      "missingStepIds": [],
+      "maxSensorReading": 83,
+      "sensorUpperLimit": 100,
+      "activeWaiverCount": 0,
+      "auditStatus": "OK"
+    }
+  ],
+  "activeShift": {
+    "shiftId": "FIXTURE:SHIFT-403",
+    "batchName": "FIXTURE:Batch #403",
+    "assetId": "FIXTURE:ASSET-RB-01",
+    "sopId": "FIXTURE:SOP-403",
+    "sopVersionUsed": "2.0",
+    "stage": "ACTIVE",
+    "steps": [
+      {
+        "stepId": "step-1",
+        "order": 1,
+        "completedAtIso": "2026-12-20T06:10:00Z",
+        "operatorId": "FIXTURE:op-1",
+        "sensorValue": 72.5,
+        "scheduledAtIso": "2026-12-20T06:00:00Z"
+      },
+      {
+        "stepId": "step-2",
+        "order": 2,
+        "completedAtIso": null,
+        "operatorId": null,
+        "sensorValue": null,
+        "scheduledAtIso": "2026-12-20T07:00:00Z"
+      }
+    ]
+  },
+  "twgLinks": [
+    {
+      "sourceAssetId": "FIXTURE:ASSET-RB-01",
+      "targetType": "JSM_INCIDENT",
+      "targetId": "FIXTURE:MAINT-12",
+      "title": "FIXTURE:Reactor B condenser fouling",
+      "url": "FIXTURE:https://example.atlassian.net/browse/MAINT-12"
+    },
+    {
+      "sourceAssetId": "FIXTURE:ASSET-RB-01",
+      "targetType": "CONFLUENCE_SOP",
+      "targetId": "FIXTURE:SOP-403",
+      "title": "FIXTURE:TCP Distillation SOP",
+      "url": "FIXTURE:https://example.atlassian.net/wiki/spaces/SAFE/pages/403"
+    }
+  ]
+}

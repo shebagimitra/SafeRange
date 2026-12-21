@@ -1,0 +1,5 @@
+{
+  "allowed": false,
+  "blockingReasons": ["FIXTURE:Revision gap detected: used 2.0, latest 2.1"],
+  "appliedWaiverIds": []
+}

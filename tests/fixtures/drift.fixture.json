@@ -1,0 +1,8 @@
+{
+  "assetId": "FIXTURE:ASSET-RB-01",
+  "windowDays": 6,
+  "status": "DRIFT_WARNING",
+  "latenessTrendMinutes": [0, 0, 0, 15, 25, 40],
+  "sensorCreepDetected": false,
+  "reasons": ["FIXTURE:Progressive lateness detected over 3 consecutive shifts"]
+}

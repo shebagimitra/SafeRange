@@ -1,0 +1,15 @@
+# Gitleaks config for `npm run verify` (filesystem scan of the working tree).
+# Uses the full default rule set; only skips third-party and generated paths.
+title = "SafeRange gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Third-party code, local tool binaries, and git internals"
+paths = [
+  '''(^|[\\/])node_modules[\\/]''',
+  '''(^|[\\/])tools[\\/]''',
+  '''(^|[\\/])\.git[\\/]''',
+  '''(^|[\\/])package-lock\.json$''',
+]

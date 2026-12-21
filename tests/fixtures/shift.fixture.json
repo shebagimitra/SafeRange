@@ -1,0 +1,26 @@
+{
+  "shiftId": "FIXTURE:SHIFT-403",
+  "batchName": "FIXTURE:Batch #403",
+  "assetId": "FIXTURE:ASSET-RB-01",
+  "sopId": "FIXTURE:SOP-403",
+  "sopVersionUsed": "2.0",
+  "stage": "ACTIVE",
+  "steps": [
+    {
+      "stepId": "step-1",
+      "order": 1,
+      "completedAtIso": "2026-12-20T06:10:00Z",
+      "operatorId": "FIXTURE:op-1",
+      "sensorValue": 72.5,
+      "scheduledAtIso": "2026-12-20T06:00:00Z"
+    },
+    {
+      "stepId": "step-2",
+      "order": 2,
+      "completedAtIso": null,
+      "operatorId": null,
+      "sensorValue": null,
+      "scheduledAtIso": "2026-12-20T07:00:00Z"
+    }
+  ]
+}

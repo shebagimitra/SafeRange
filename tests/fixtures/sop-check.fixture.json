@@ -1,0 +1,7 @@
+{
+  "sopId": "FIXTURE:SOP-403",
+  "usedVersion": "2.0",
+  "latestApprovedVersion": "2.1",
+  "revisionGapDetected": true,
+  "affectedStepIds": ["step-2"]
+}

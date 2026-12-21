@@ -1,0 +1,26 @@
+[
+  {
+    "type": "LATE_SIGN_OFF",
+    "shiftId": "FIXTURE:SHIFT-403",
+    "assetId": "FIXTURE:ASSET-RB-01",
+    "payload": { "stepId": "step-1", "lateMinutes": 45 }
+  },
+  {
+    "type": "SENSOR_SPIKE",
+    "shiftId": "FIXTURE:SHIFT-403",
+    "assetId": "FIXTURE:ASSET-RB-01",
+    "payload": { "stepId": "step-1", "sensorValue": 96.5 }
+  },
+  {
+    "type": "SOP_VERSION_BUMP",
+    "shiftId": "FIXTURE:SHIFT-403",
+    "assetId": "FIXTURE:ASSET-RB-01",
+    "payload": { "sopId": "FIXTURE:SOP-403", "newVersion": "2.2", "changedStepIds": ["step-1"] }
+  },
+  {
+    "type": "MISSED_CHECK",
+    "shiftId": "FIXTURE:SHIFT-403",
+    "assetId": "FIXTURE:ASSET-RB-01",
+    "payload": { "stepId": "step-2" }
+  }
+]

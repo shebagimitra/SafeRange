@@ -1,0 +1,14 @@
+# Dependencies and local tool binaries
+node_modules/
+tools/
+
+# Secrets: never commit
+.env*
+*.key
+*.pem
+
+# Build output
+dist/
+coverage/
+
+# NOTE: .kiro/ must never be ignored; it is part of the tracked spec.

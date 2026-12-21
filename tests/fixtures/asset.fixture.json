@@ -1,0 +1,7 @@
+{
+  "assetId": "FIXTURE:ASSET-RB-01",
+  "name": "FIXTURE:Reactor B",
+  "operationalState": "DEGRADED",
+  "calibrationDueIso": "2027-06-30T00:00:00Z",
+  "openMaintenanceIssueKeys": ["FIXTURE:MAINT-12"]
+}
