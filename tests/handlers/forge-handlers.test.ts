@@ -1,0 +1,390 @@
+// C8 Forge Handlers & Rovo Actions tests (read-only, written before src/handlers/* exists).
+// Derived from build guide section 6 (C8), static/dashboard/src/types.ts (ResolverMap), and src/shared/atlassian-clients.ts.
+// Assumed handler signatures: every handler is `(deps: HandlerDeps, payload?: unknown) => Promise<...>`.
+// Assumed error contract: SafeRangeError('C8', step, code, ...) with steps/codes asserted via expectC8 callers below:
+//   validate-payload/PAYLOAD_INVALID, load-shift/SHIFT_NOT_FOUND, load-asset/ASSET_NOT_FOUND, load-asset|load-sop|load-twg/UPSTREAM_FAILED,
+//   load-preset/PRESET_NOT_FOUND, load-preset/UPSTREAM_FAILED, log-step/STEP_NOT_FOUND, publish-report/UPSTREAM_FAILED.
+import { describe, expect, it, vi } from 'vitest';
+import { assessDrift } from '../../src/components/drift-detector/index';
+import { evaluateReadiness } from '../../src/components/readiness-engine/index';
+import { applySimulatedEvent, parseIndustryPreset } from '../../src/components/seed-sandbox/index';
+import { verifySopRevision } from '../../src/components/sop-verifier/index';
+import { validateShiftTransition } from '../../src/components/workflow-validator/index';
+import { HeartbeatRecordSchema, type HeartbeatRecord } from '../../src/contracts/heartbeat';
+import { ReadinessReportSchema } from '../../src/contracts/readiness';
+import { IndustryPresetSchema, type IndustryPreset, type SimulatedEvent } from '../../src/contracts/sandbox';
+import { ShiftRecordSchema, type ShiftRecord } from '../../src/contracts/shift';
+import { WaiverRecordSchema, type WaiverRecord } from '../../src/contracts/waiver';
+import { getDriftHistory, runReadinessCheck as rovoRunReadinessCheck } from '../../src/handlers/rovo';
+import {
+  getDashboardState,
+  injectSimulatedEvent,
+  loadDemoPreset,
+  logStepCheck,
+  runReadinessCheck,
+  triggerHeartbeatAudit,
+} from '../../src/handlers/resolvers';
+import { scheduledHeartbeatAudit } from '../../src/handlers/trigger';
+import { workflowValidator } from '../../src/handlers/validator';
+import {
+  assetFallbackKey,
+  heartbeatsKey,
+  presetActiveKey,
+  readinessKey,
+  shiftKey,
+  sopFallbackKey,
+  twgFallbackKey,
+  waiversKey,
+  type AtlassianClients,
+  type HandlerDeps,
+  type StorageKey,
+} from '../../src/shared/atlassian-clients';
+import { SafeRangeError } from '../../src/shared/errors';
+import presetFixture from '../fixtures/preset.fixture.json';
+import eventsFixture from '../fixtures/simulated-events.fixture.json';
+import waiverFixture from '../fixtures/waiver.fixture.json';
+
+const NOW = '2026-12-20T08:00:00Z';
+const AUDIT_DATE = '2026-12-20';
+
+const preset: IndustryPreset = IndustryPresetSchema.parse(presetFixture);
+const shift: ShiftRecord = ShiftRecordSchema.parse(preset.activeShift);
+const asset = preset.assets.find((candidate) => candidate.assetId === shift.assetId);
+if (asset === undefined) {
+  throw new Error('fixture preset has no asset for its active shift');
+}
+const waiver: WaiverRecord = WaiverRecordSchema.parse(waiverFixture);
+const SHIFT_ID = shift.shiftId;
+const ASSET_ID = shift.assetId;
+
+function eventOfType(type: SimulatedEvent['type']): unknown {
+  const found = (eventsFixture as Array<Record<string, unknown>>).find((candidate) => candidate['type'] === type);
+  if (found === undefined) {
+    throw new Error(`missing fixture event ${type}`);
+  }
+  return structuredClone(found);
+}
+
+/** Asserts a rejected promise is SafeRangeError('C8', step, code). */
+async function expectC8(promise: Promise<unknown>, step: string, code: string): Promise<void> {
+  await expect(promise).rejects.toBeInstanceOf(SafeRangeError);
+  await expect(promise).rejects.toThrow(new RegExp(`^\\[C8:${step}\\] ${code}:`));
+}
+
+interface Env {
+  deps: HandlerDeps;
+  store: Map<StorageKey, unknown>;
+  setSpy: ReturnType<typeof vi.fn>;
+  clients: { [K in keyof AtlassianClients]: ReturnType<typeof vi.fn> };
+}
+
+/** Fully populated offline environment: storage seeded as after loadDemoPreset, clients return fixture data. */
+function makeEnv(options: { seedStorage?: boolean; clients?: Partial<AtlassianClients> } = {}): Env {
+  const store = new Map<StorageKey, unknown>();
+  if (options.seedStorage !== false) {
+    store.set(presetActiveKey(), structuredClone(preset));
+    store.set(shiftKey(SHIFT_ID), structuredClone(shift));
+    store.set(heartbeatsKey(ASSET_ID), structuredClone(preset.heartbeats));
+    store.set(waiversKey(SHIFT_ID), [structuredClone(waiver)]);
+  }
+  const setSpy = vi.fn((key: StorageKey, value: unknown): Promise<void> => {
+    store.set(key, structuredClone(value));
+    return Promise.resolve();
+  });
+  const clients = {
+    getAssetStatus: vi.fn((): Promise<typeof asset | null> => Promise.resolve(structuredClone(asset ?? null))),
+    getSopMetadata: vi.fn(() => Promise.resolve(structuredClone(preset.sop))),
+    getTwgLinks: vi.fn(() => Promise.resolve(structuredClone(preset.twgLinks))),
+    publishDailyReport: vi.fn(() => Promise.resolve({ pageId: 'FIXTURE:page-1', url: 'FIXTURE:https://example.atlassian.net/wiki/page-1' })),
+    ...options.clients,
+  } as Env['clients'];
+  const deps: HandlerDeps = {
+    storage: { get: (key) => Promise.resolve(structuredClone(store.get(key))), set: setSpy },
+    clients: clients as unknown as AtlassianClients,
+    clock: { nowIso: () => NOW },
+    ids: { nextId: (prefix) => `${prefix}-1` },
+    seeds: { loadPreset: vi.fn((presetId: string) => Promise.resolve(presetId === 'chemical' ? structuredClone(presetFixture) : undefined)) },
+  };
+  return { deps, store, setSpy, clients };
+}
+
+/** What C1-C4 must produce for the fixture inputs; handlers have to match it exactly (zero logic in C8). */
+function expectedReadiness(): unknown {
+  return evaluateReadiness({
+    shiftId: SHIFT_ID,
+    asset,
+    sopCheck: verifySopRevision(shift, preset.sop),
+    drift: assessDrift(ASSET_ID, preset.heartbeats),
+    twgLinks: preset.twgLinks,
+    nowIso: NOW,
+  });
+}
+
+describe('resolvers.runReadinessCheck', () => {
+  it('returns exactly what C1/C2/C3 compute for the stored shift and client data, and persists it as lastReadiness', async () => {
+    const env = makeEnv();
+    const report = await runReadinessCheck(env.deps, { shiftId: SHIFT_ID, assetId: ASSET_ID });
+    expect(ReadinessReportSchema.parse(report)).toEqual(expectedReadiness());
+    expect(report.humanActionRequired).toBe(true);
+    expect(env.store.get(readinessKey(SHIFT_ID))).toEqual(report);
+  });
+
+  it('uses the Forge Storage fallback registry only when the client reports no record', async () => {
+    const env = makeEnv({
+      clients: { getAssetStatus: vi.fn(() => Promise.resolve(null)), getSopMetadata: vi.fn(() => Promise.resolve(null)), getTwgLinks: vi.fn(() => Promise.resolve(null)) },
+    });
+    env.store.set(assetFallbackKey(ASSET_ID), structuredClone(asset));
+    env.store.set(sopFallbackKey(shift.sopId), structuredClone(preset.sop));
+    env.store.set(twgFallbackKey(ASSET_ID), structuredClone(preset.twgLinks));
+    await expect(runReadinessCheck(env.deps, { shiftId: SHIFT_ID, assetId: ASSET_ID })).resolves.toEqual(expectedReadiness());
+  });
+
+  it('throws SHIFT_NOT_FOUND when the shift is missing from storage', async () => {
+    const env = makeEnv({ seedStorage: false });
+    await expectC8(runReadinessCheck(env.deps, { shiftId: SHIFT_ID, assetId: ASSET_ID }), 'load-shift', 'SHIFT_NOT_FOUND');
+  });
+
+  it('throws ASSET_NOT_FOUND when neither the client nor the fallback registry knows the asset', async () => {
+    const env = makeEnv({ clients: { getAssetStatus: vi.fn(() => Promise.resolve(null)) } });
+    await expectC8(runReadinessCheck(env.deps, { shiftId: SHIFT_ID, assetId: ASSET_ID }), 'load-asset', 'ASSET_NOT_FOUND');
+  });
+
+  it('surfaces an asset lookup 500 as UPSTREAM_FAILED and does not fall back to stored or fake data', async () => {
+    const env = makeEnv({ clients: { getAssetStatus: vi.fn(() => Promise.reject(new Error('HTTP 500'))) } });
+    env.store.set(assetFallbackKey(ASSET_ID), structuredClone(asset));
+    await expectC8(runReadinessCheck(env.deps, { shiftId: SHIFT_ID, assetId: ASSET_ID }), 'load-asset', 'UPSTREAM_FAILED');
+    expect(env.store.has(readinessKey(SHIFT_ID))).toBe(false);
+  });
+
+  it('surfaces SOP and Teamwork Graph 500s as UPSTREAM_FAILED', async () => {
+    const sopDown = makeEnv({ clients: { getSopMetadata: vi.fn(() => Promise.reject(new Error('HTTP 500'))) } });
+    await expectC8(runReadinessCheck(sopDown.deps, { shiftId: SHIFT_ID, assetId: ASSET_ID }), 'load-sop', 'UPSTREAM_FAILED');
+    const twgDown = makeEnv({ clients: { getTwgLinks: vi.fn(() => Promise.reject(new Error('HTTP 500'))) } });
+    await expectC8(runReadinessCheck(twgDown.deps, { shiftId: SHIFT_ID, assetId: ASSET_ID }), 'load-twg', 'UPSTREAM_FAILED');
+  });
+
+  it.each([
+    ['undefined payload', undefined],
+    ['empty shiftId', { shiftId: '', assetId: ASSET_ID }],
+    ['missing assetId', { shiftId: SHIFT_ID }],
+    ['non-string assetId', { shiftId: SHIFT_ID, assetId: 7 }],
+    ['unknown extra key', { shiftId: SHIFT_ID, assetId: ASSET_ID, force: true }],
+  ])('rejects an invalid payload at the boundary: %s', async (_label, payload) => {
+    const env = makeEnv();
+    await expectC8(runReadinessCheck(env.deps, payload), 'validate-payload', 'PAYLOAD_INVALID');
+    expect(env.clients.getAssetStatus).not.toHaveBeenCalled();
+  });
+});
+
+describe('rovo.runReadinessCheck', () => {
+  it('runs the same orchestration as the dashboard resolver and yields the identical report', async () => {
+    const dashboardEnv = makeEnv();
+    const rovoEnv = makeEnv();
+    const payload = { shiftId: SHIFT_ID, assetId: ASSET_ID };
+    const fromDashboard = await runReadinessCheck(dashboardEnv.deps, payload);
+    const fromRovo = await rovoRunReadinessCheck(rovoEnv.deps, payload);
+    expect(fromRovo).toEqual(fromDashboard);
+    for (const name of ['getAssetStatus', 'getSopMetadata', 'getTwgLinks'] as const) {
+      expect(rovoEnv.clients[name].mock.calls).toEqual(dashboardEnv.clients[name].mock.calls);
+    }
+    expect(rovoEnv.store.get(readinessKey(SHIFT_ID))).toEqual(dashboardEnv.store.get(readinessKey(SHIFT_ID)));
+  });
+
+  it('fails exactly like the resolver for a missing shift, an upstream 500, and an invalid payload', async () => {
+    await expectC8(rovoRunReadinessCheck(makeEnv({ seedStorage: false }).deps, { shiftId: SHIFT_ID, assetId: ASSET_ID }), 'load-shift', 'SHIFT_NOT_FOUND');
+    const down = makeEnv({ clients: { getAssetStatus: vi.fn(() => Promise.reject(new Error('HTTP 500'))) } });
+    await expectC8(rovoRunReadinessCheck(down.deps, { shiftId: SHIFT_ID, assetId: ASSET_ID }), 'load-asset', 'UPSTREAM_FAILED');
+    await expectC8(rovoRunReadinessCheck(makeEnv().deps, { shiftId: '' }), 'validate-payload', 'PAYLOAD_INVALID');
+  });
+});
+
+describe('rovo.getDriftHistory', () => {
+  it('returns the C2 assessment of the stored heartbeats:<assetId> history', async () => {
+    const env = makeEnv();
+    await expect(getDriftHistory(env.deps, { assetId: ASSET_ID })).resolves.toEqual(assessDrift(ASSET_ID, preset.heartbeats));
+  });
+
+  it('treats an absent history as empty (C2 reports insufficient history) and rejects an invalid payload', async () => {
+    const env = makeEnv({ seedStorage: false });
+    await expect(getDriftHistory(env.deps, { assetId: ASSET_ID })).resolves.toEqual(assessDrift(ASSET_ID, []));
+    await expectC8(getDriftHistory(env.deps, {}), 'validate-payload', 'PAYLOAD_INVALID');
+  });
+});
+
+describe('resolvers.getDashboardState', () => {
+  it('returns the active preset with lastReadiness null before any check', async () => {
+    const env = makeEnv();
+    await expect(getDashboardState(env.deps)).resolves.toEqual({ preset, lastReadiness: null });
+  });
+
+  it('returns the stored lastReadiness after a check', async () => {
+    const env = makeEnv();
+    const report = await runReadinessCheck(env.deps, { shiftId: SHIFT_ID, assetId: ASSET_ID });
+    await expect(getDashboardState(env.deps)).resolves.toEqual({ preset, lastReadiness: report });
+  });
+
+  it('throws PRESET_NOT_FOUND when no preset is active (no empty default state)', async () => {
+    await expectC8(getDashboardState(makeEnv({ seedStorage: false }).deps), 'load-preset', 'PRESET_NOT_FOUND');
+  });
+});
+
+describe('resolvers.logStepCheck', () => {
+  const payload = { shiftId: SHIFT_ID, stepId: 'step-2', operatorId: 'FIXTURE:op-2', sensorValue: 55.5 };
+
+  it('completes the step using the injected clock and persists the updated shift', async () => {
+    const env = makeEnv();
+    const updated = await logStepCheck(env.deps, payload);
+    const step = updated.steps.find((candidate) => candidate.stepId === 'step-2');
+    expect(step).toMatchObject({ completedAtIso: NOW, operatorId: 'FIXTURE:op-2', sensorValue: 55.5 });
+    expect(updated.steps.find((candidate) => candidate.stepId === 'step-1')).toEqual(shift.steps.find((candidate) => candidate.stepId === 'step-1'));
+    expect(ShiftRecordSchema.parse(env.store.get(shiftKey(SHIFT_ID)))).toEqual(updated);
+  });
+
+  it('throws SHIFT_NOT_FOUND, STEP_NOT_FOUND and PAYLOAD_INVALID loudly', async () => {
+    await expectC8(logStepCheck(makeEnv({ seedStorage: false }).deps, payload), 'load-shift', 'SHIFT_NOT_FOUND');
+    await expectC8(logStepCheck(makeEnv().deps, { ...payload, stepId: 'step-999' }), 'log-step', 'STEP_NOT_FOUND');
+    await expectC8(logStepCheck(makeEnv().deps, { shiftId: SHIFT_ID, stepId: 'step-2' }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(logStepCheck(makeEnv().deps, { ...payload, sensorValue: 'hot' }), 'validate-payload', 'PAYLOAD_INVALID');
+  });
+});
+
+describe('resolvers.loadDemoPreset', () => {
+  it('validates through C7, activates the preset, stores the shift, and returns DashboardState', async () => {
+    const env = makeEnv({ seedStorage: false });
+    const state = await loadDemoPreset(env.deps, { presetId: 'chemical' });
+    expect(state).toEqual({ preset: parseIndustryPreset(structuredClone(presetFixture)), lastReadiness: null });
+    expect(env.store.get(presetActiveKey())).toEqual(state.preset);
+    expect(env.store.get(shiftKey(SHIFT_ID))).toEqual(shift);
+  });
+
+  it('seeds heartbeats:<assetId> only when empty and never overwrites existing history', async () => {
+    const fresh = makeEnv({ seedStorage: false });
+    await loadDemoPreset(fresh.deps, { presetId: 'chemical' });
+    expect(fresh.store.get(heartbeatsKey(ASSET_ID))).toEqual(preset.heartbeats);
+
+    const existing: HeartbeatRecord[] = [HeartbeatRecordSchema.parse({ ...preset.heartbeats[0], dateIso: '2026-11-01' })];
+    const kept = makeEnv({ seedStorage: false });
+    kept.store.set(heartbeatsKey(ASSET_ID), structuredClone(existing));
+    await loadDemoPreset(kept.deps, { presetId: 'chemical' });
+    expect(kept.store.get(heartbeatsKey(ASSET_ID))).toEqual(existing);
+  });
+
+  it('rejects an unknown presetId at the boundary and fails loudly when the seed is absent or the loader fails', async () => {
+    await expectC8(loadDemoPreset(makeEnv().deps, { presetId: 'bogus' }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(loadDemoPreset(makeEnv().deps, {}), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(loadDemoPreset(makeEnv().deps, { presetId: 'nuclear' }), 'load-preset', 'PRESET_NOT_FOUND');
+    const broken = makeEnv();
+    const deps: HandlerDeps = { ...broken.deps, seeds: { loadPreset: () => Promise.reject(new Error('disk error')) } };
+    await expectC8(loadDemoPreset(deps, { presetId: 'chemical' }), 'load-preset', 'UPSTREAM_FAILED');
+  });
+});
+
+describe('resolvers.injectSimulatedEvent', () => {
+  it('applies the event through C7, persists preset, shift and SOP fallback, and returns DashboardState', async () => {
+    const env = makeEnv();
+    const event = eventOfType('SOP_VERSION_BUMP');
+    const expected = applySimulatedEvent(preset, event);
+    const state = await injectSimulatedEvent(env.deps, { event });
+    expect(state.preset).toEqual(expected);
+    expect(env.store.get(presetActiveKey())).toEqual(expected);
+    expect(env.store.get(shiftKey(SHIFT_ID))).toEqual(expected.activeShift);
+    expect(env.store.get(sopFallbackKey(expected.sop.sopId))).toEqual(expected.sop);
+  });
+
+  it('does not mutate the stored preset when C7 rejects the event, and propagates the C7 error', async () => {
+    const env = makeEnv();
+    const unknownShift = { ...(eventOfType('MISSED_CHECK') as object), shiftId: 'FIXTURE:SHIFT-UNKNOWN' };
+    await expect(injectSimulatedEvent(env.deps, { event: unknownShift })).rejects.toBeInstanceOf(SafeRangeError);
+    expect(env.store.get(presetActiveKey())).toEqual(preset);
+  });
+
+  it('rejects an invalid payload and a missing active preset loudly', async () => {
+    await expectC8(injectSimulatedEvent(makeEnv().deps, { event: { type: 'NOPE' } }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(injectSimulatedEvent(makeEnv().deps, undefined), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(injectSimulatedEvent(makeEnv({ seedStorage: false }).deps, { event: eventOfType('MISSED_CHECK') }), 'load-preset', 'PRESET_NOT_FOUND');
+  });
+});
+
+describe('trigger.scheduledHeartbeatAudit', () => {
+  it('appends the C6 heartbeat to heartbeats:<assetId> keeping all prior history, then publishes the report', async () => {
+    const env = makeEnv();
+    const result = await scheduledHeartbeatAudit(env.deps);
+    const stored = (env.store.get(heartbeatsKey(ASSET_ID)) as HeartbeatRecord[]).map((record) => HeartbeatRecordSchema.parse(record));
+    expect(stored.slice(0, preset.heartbeats.length)).toEqual(preset.heartbeats);
+    expect(stored).toHaveLength(preset.heartbeats.length + 1);
+    expect(stored.at(-1)).toMatchObject({ dateIso: AUDIT_DATE, shiftId: SHIFT_ID, assetId: ASSET_ID, auditStatus: 'EXCEPTION', missingStepIds: ['step-2'] });
+    expect(env.clients.publishDailyReport).toHaveBeenCalledTimes(1);
+    const published = env.clients.publishDailyReport.mock.calls[0]?.[0] as { auditDateIso: string; reportMarkdown: string };
+    expect(published.auditDateIso).toBe(AUDIT_DATE);
+    expect(published.reportMarkdown).toContain('AUDIT EXCEPTION');
+    expect(result).toMatchObject({ auditDateIso: AUDIT_DATE, publishedPageId: 'FIXTURE:page-1' });
+  });
+
+  it('never writes a shorter heartbeats list than what was stored, even across repeated runs', async () => {
+    const env = makeEnv();
+    await scheduledHeartbeatAudit(env.deps);
+    await scheduledHeartbeatAudit(env.deps);
+    const lengths = env.setSpy.mock.calls
+      .filter(([key]) => key === heartbeatsKey(ASSET_ID))
+      .map(([, value]) => (value as unknown[]).length);
+    expect(lengths.length).toBeGreaterThan(0);
+    expect(lengths.every((length, index) => length >= (lengths[index - 1] ?? preset.heartbeats.length))).toBe(true);
+    expect(lengths.at(-1)).toBeGreaterThanOrEqual(preset.heartbeats.length + 1);
+  });
+
+  it('keeps the appended heartbeat and throws UPSTREAM_FAILED when the Confluence publish fails', async () => {
+    const env = makeEnv({ clients: { publishDailyReport: vi.fn(() => Promise.reject(new Error('HTTP 500'))) } });
+    await expectC8(scheduledHeartbeatAudit(env.deps), 'publish-report', 'UPSTREAM_FAILED');
+    expect(env.store.get(heartbeatsKey(ASSET_ID))).toHaveLength(preset.heartbeats.length + 1);
+  });
+
+  it('throws PRESET_NOT_FOUND or SHIFT_NOT_FOUND instead of auditing nothing, and publishes nothing', async () => {
+    const noPreset = makeEnv({ seedStorage: false });
+    await expectC8(scheduledHeartbeatAudit(noPreset.deps), 'load-preset', 'PRESET_NOT_FOUND');
+    const noShift = makeEnv();
+    noShift.store.delete(shiftKey(SHIFT_ID));
+    await expectC8(scheduledHeartbeatAudit(noShift.deps), 'load-shift', 'SHIFT_NOT_FOUND');
+    expect(noPreset.clients.publishDailyReport).not.toHaveBeenCalled();
+    expect(noShift.clients.publishDailyReport).not.toHaveBeenCalled();
+  });
+});
+
+describe('resolvers.triggerHeartbeatAudit', () => {
+  it('runs the same append-and-publish path for the requested asset and returns a summary message', async () => {
+    const env = makeEnv();
+    const summary = await triggerHeartbeatAudit(env.deps, { assetId: ASSET_ID });
+    expect(summary.message.length).toBeGreaterThan(0);
+    expect(env.store.get(heartbeatsKey(ASSET_ID))).toHaveLength(preset.heartbeats.length + 1);
+    expect(env.clients.publishDailyReport).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects an invalid payload and surfaces a Confluence failure loudly', async () => {
+    await expectC8(triggerHeartbeatAudit(makeEnv().deps, {}), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(triggerHeartbeatAudit(makeEnv().deps, { assetId: 5 }), 'validate-payload', 'PAYLOAD_INVALID');
+    const down = makeEnv({ clients: { publishDailyReport: vi.fn(() => Promise.reject(new Error('HTTP 500'))) } });
+    await expectC8(triggerHeartbeatAudit(down.deps, { assetId: ASSET_ID }), 'publish-report', 'UPSTREAM_FAILED');
+  });
+});
+
+describe('validator.workflowValidator', () => {
+  it('returns exactly the C4 decision for the stored shift, waivers, latest SOP and injected clock', async () => {
+    const env = makeEnv();
+    const expected = validateShiftTransition({ shift, latestSop: preset.sop, waivers: [waiver], nowIso: NOW });
+    await expect(workflowValidator(env.deps, { shiftId: SHIFT_ID })).resolves.toEqual(expected);
+  });
+
+  it('treats an absent waivers:<shiftId> key as no waivers', async () => {
+    const env = makeEnv();
+    env.store.delete(waiversKey(SHIFT_ID));
+    const expected = validateShiftTransition({ shift, latestSop: preset.sop, waivers: [], nowIso: NOW });
+    await expect(workflowValidator(env.deps, { shiftId: SHIFT_ID })).resolves.toEqual(expected);
+  });
+
+  it('throws SHIFT_NOT_FOUND, UPSTREAM_FAILED and PAYLOAD_INVALID instead of allowing the transition', async () => {
+    await expectC8(workflowValidator(makeEnv({ seedStorage: false }).deps, { shiftId: SHIFT_ID }), 'load-shift', 'SHIFT_NOT_FOUND');
+    const down = makeEnv({ clients: { getSopMetadata: vi.fn(() => Promise.reject(new Error('HTTP 500'))) } });
+    await expectC8(workflowValidator(down.deps, { shiftId: SHIFT_ID }), 'load-sop', 'UPSTREAM_FAILED');
+    await expectC8(workflowValidator(makeEnv().deps, { shiftId: '' }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(workflowValidator(makeEnv().deps, undefined), 'validate-payload', 'PAYLOAD_INVALID');
+  });
+});
