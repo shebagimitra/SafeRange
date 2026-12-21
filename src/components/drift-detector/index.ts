@@ -18,7 +18,7 @@ const logger = createLogger('drift-detector');
 /** Most recent records (after asset filtering and sorting) that the trend is computed over. */
 export const DRIFT_WINDOW_RECORDS = 7;
 /** Consecutive strictly increasing lateMinutes steps, ending at the latest record, needed for a warning. */
-export const LATENESS_MIN_CONSECUTIVE_INCREASES = 3;
+export const LATENESS_MIN_CONSECUTIVE_INCREASES = 2;
 /** Latest lateMinutes at or above this value is required for a lateness warning. */
 export const LATENESS_WARNING_MINUTES = 15;
 /** Latest lateMinutes at or above this value is critical on its own. */
