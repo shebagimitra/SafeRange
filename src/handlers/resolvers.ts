@@ -223,6 +223,11 @@ export async function triggerHeartbeatAudit(deps: HandlerDeps, payload?: unknown
 }
 
 async function dashboardStateFor(deps: HandlerDeps, preset: IndustryPreset): Promise<DashboardState> {
+  // `shift:<id>` is the single source of truth for the live checklist; preset.activeShift is only the seed snapshot.
+  const liveShift = await readOptional(deps, shiftKey(preset.activeShift.shiftId), ShiftRecordSchema, 'load-shift');
   const lastReadiness = await readOptional(deps, readinessKey(preset.activeShift.shiftId), ReadinessReportSchema, 'load-readiness');
-  return { preset, lastReadiness: lastReadiness === undefined ? null : lastReadiness };
+  return {
+    preset: liveShift === undefined ? preset : { ...preset, activeShift: liveShift },
+    lastReadiness: lastReadiness === undefined ? null : lastReadiness,
+  };
 }

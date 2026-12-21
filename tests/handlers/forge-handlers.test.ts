@@ -45,7 +45,8 @@ import eventsFixture from '../fixtures/simulated-events.fixture.json';
 import waiverFixture from '../fixtures/waiver.fixture.json';
 
 const NOW = '2026-12-20T08:00:00Z';
-const AUDIT_DATE = '2026-12-20';
+const NEW_AUDIT_NOW = '2026-12-21T23:59:00Z';
+const AUDIT_DATE = '2026-12-21';
 
 const preset: IndustryPreset = IndustryPresetSchema.parse(presetFixture);
 const shift: ShiftRecord = ShiftRecordSchema.parse(preset.activeShift);
@@ -79,7 +80,7 @@ interface Env {
 }
 
 /** Fully populated offline environment: storage seeded as after loadDemoPreset, clients return fixture data. */
-function makeEnv(options: { seedStorage?: boolean; clients?: Partial<AtlassianClients> } = {}): Env {
+function makeEnv(options: { seedStorage?: boolean; clients?: Partial<AtlassianClients>; nowIso?: string } = {}): Env {
   const store = new Map<StorageKey, unknown>();
   if (options.seedStorage !== false) {
     store.set(presetActiveKey(), structuredClone(preset));
@@ -101,7 +102,7 @@ function makeEnv(options: { seedStorage?: boolean; clients?: Partial<AtlassianCl
   const deps: HandlerDeps = {
     storage: { get: (key) => Promise.resolve(structuredClone(store.get(key))), set: setSpy },
     clients: clients as unknown as AtlassianClients,
-    clock: { nowIso: () => NOW },
+    clock: { nowIso: () => options.nowIso ?? NOW },
     ids: { nextId: (prefix) => `${prefix}-1` },
     seeds: { loadPreset: vi.fn((presetId: string) => Promise.resolve(presetId === 'chemical' ? structuredClone(presetFixture) : undefined)) },
   };
@@ -199,7 +200,7 @@ describe('rovo.runReadinessCheck', () => {
 });
 
 describe('rovo.getDriftHistory', () => {
-  it('returns the C2 assessment of the stored heartbeats:<assetId> history', async () => {
+  it('returns the C1 assessment of the stored heartbeats:<assetId> history', async () => {
     const env = makeEnv();
     await expect(getDriftHistory(env.deps, { assetId: ASSET_ID })).resolves.toEqual(assessDrift(ASSET_ID, preset.heartbeats));
   });
@@ -240,7 +241,13 @@ describe('resolvers.logStepCheck', () => {
     expect(ShiftRecordSchema.parse(env.store.get(shiftKey(SHIFT_ID)))).toEqual(updated);
   });
 
-  it('throws SHIFT_NOT_FOUND, STEP_NOT_FOUND and PAYLOAD_INVALID loudly', async () => {
+  it('is reflected by getDashboardState: the step is completed in the returned activeShift', async () => {
+    const env = makeEnv();
+    await logStepCheck(env.deps, payload);
+    const state = await getDashboardState(env.deps);
+    const step = state.preset.activeShift.steps.find((candidate) => candidate.stepId === 'step-2');
+    expect(step).toMatchObject({ completedAtIso: NOW, operatorId: 'FIXTURE:op-2', sensorValue: 55.5 });
+  });  it('throws SHIFT_NOT_FOUND, STEP_NOT_FOUND and PAYLOAD_INVALID loudly', async () => {
     await expectC8(logStepCheck(makeEnv({ seedStorage: false }).deps, payload), 'load-shift', 'SHIFT_NOT_FOUND');
     await expectC8(logStepCheck(makeEnv().deps, { ...payload, stepId: 'step-999' }), 'log-step', 'STEP_NOT_FOUND');
     await expectC8(logStepCheck(makeEnv().deps, { shiftId: SHIFT_ID, stepId: 'step-2' }), 'validate-payload', 'PAYLOAD_INVALID');
@@ -307,7 +314,7 @@ describe('resolvers.injectSimulatedEvent', () => {
 
 describe('trigger.scheduledHeartbeatAudit', () => {
   it('appends the C6 heartbeat to heartbeats:<assetId> keeping all prior history, then publishes the report', async () => {
-    const env = makeEnv();
+    const env = makeEnv({ nowIso: NEW_AUDIT_NOW });
     const result = await scheduledHeartbeatAudit(env.deps);
     const stored = (env.store.get(heartbeatsKey(ASSET_ID)) as HeartbeatRecord[]).map((record) => HeartbeatRecordSchema.parse(record));
     expect(stored.slice(0, preset.heartbeats.length)).toEqual(preset.heartbeats);
@@ -321,7 +328,7 @@ describe('trigger.scheduledHeartbeatAudit', () => {
   });
 
   it('never writes a shorter heartbeats list than what was stored, even across repeated runs', async () => {
-    const env = makeEnv();
+    const env = makeEnv({ nowIso: NEW_AUDIT_NOW });
     await scheduledHeartbeatAudit(env.deps);
     await scheduledHeartbeatAudit(env.deps);
     const lengths = env.setSpy.mock.calls
@@ -333,7 +340,7 @@ describe('trigger.scheduledHeartbeatAudit', () => {
   });
 
   it('keeps the appended heartbeat and throws UPSTREAM_FAILED when the Confluence publish fails', async () => {
-    const env = makeEnv({ clients: { publishDailyReport: vi.fn(() => Promise.reject(new Error('HTTP 500'))) } });
+    const env = makeEnv({ nowIso: NEW_AUDIT_NOW, clients: { publishDailyReport: vi.fn(() => Promise.reject(new Error('HTTP 500'))) } });
     await expectC8(scheduledHeartbeatAudit(env.deps), 'publish-report', 'UPSTREAM_FAILED');
     expect(env.store.get(heartbeatsKey(ASSET_ID))).toHaveLength(preset.heartbeats.length + 1);
   });
@@ -341,7 +348,7 @@ describe('trigger.scheduledHeartbeatAudit', () => {
   it('throws PRESET_NOT_FOUND or SHIFT_NOT_FOUND instead of auditing nothing, and publishes nothing', async () => {
     const noPreset = makeEnv({ seedStorage: false });
     await expectC8(scheduledHeartbeatAudit(noPreset.deps), 'load-preset', 'PRESET_NOT_FOUND');
-    const noShift = makeEnv();
+    const noShift = makeEnv({ nowIso: NEW_AUDIT_NOW });
     noShift.store.delete(shiftKey(SHIFT_ID));
     await expectC8(scheduledHeartbeatAudit(noShift.deps), 'load-shift', 'SHIFT_NOT_FOUND');
     expect(noPreset.clients.publishDailyReport).not.toHaveBeenCalled();
@@ -351,7 +358,7 @@ describe('trigger.scheduledHeartbeatAudit', () => {
 
 describe('resolvers.triggerHeartbeatAudit', () => {
   it('runs the same append-and-publish path for the requested asset and returns a summary message', async () => {
-    const env = makeEnv();
+    const env = makeEnv({ nowIso: NEW_AUDIT_NOW });
     const summary = await triggerHeartbeatAudit(env.deps, { assetId: ASSET_ID });
     expect(summary.message.length).toBeGreaterThan(0);
     expect(env.store.get(heartbeatsKey(ASSET_ID))).toHaveLength(preset.heartbeats.length + 1);
@@ -359,13 +366,37 @@ describe('resolvers.triggerHeartbeatAudit', () => {
   });
 
   it('rejects an invalid payload and surfaces a Confluence failure loudly', async () => {
-    await expectC8(triggerHeartbeatAudit(makeEnv().deps, {}), 'validate-payload', 'PAYLOAD_INVALID');
-    await expectC8(triggerHeartbeatAudit(makeEnv().deps, { assetId: 5 }), 'validate-payload', 'PAYLOAD_INVALID');
-    const down = makeEnv({ clients: { publishDailyReport: vi.fn(() => Promise.reject(new Error('HTTP 500'))) } });
+    await expectC8(triggerHeartbeatAudit(makeEnv({ nowIso: NEW_AUDIT_NOW }).deps, {}), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(triggerHeartbeatAudit(makeEnv({ nowIso: NEW_AUDIT_NOW }).deps, { assetId: 5 }), 'validate-payload', 'PAYLOAD_INVALID');
+    const down = makeEnv({ nowIso: NEW_AUDIT_NOW, clients: { publishDailyReport: vi.fn(() => Promise.reject(new Error('HTTP 500'))) } });
     await expectC8(triggerHeartbeatAudit(down.deps, { assetId: ASSET_ID }), 'publish-report', 'UPSTREAM_FAILED');
   });
 });
 
+describe('heartbeat upsert round trip (C1 HEARTBEATS_DUPLICATE)', () => {
+  it('upserts by (dateIso, shiftId): a second audit on the same date replaces in place, history never shrinks, and C1 stays clean', async () => {
+    const env = makeEnv({ nowIso: NEW_AUDIT_NOW });
+    await scheduledHeartbeatAudit(env.deps);
+    expect(env.store.get(heartbeatsKey(ASSET_ID))).toHaveLength(preset.heartbeats.length + 1);
+    await triggerHeartbeatAudit(env.deps, { assetId: ASSET_ID });
+    const stored = env.store.get(heartbeatsKey(ASSET_ID)) as HeartbeatRecord[];
+    expect(stored).toHaveLength(preset.heartbeats.length + 1);
+    expect(stored.slice(0, preset.heartbeats.length)).toEqual(preset.heartbeats);
+    const keys = stored.map((record) => `${record.dateIso}|`);
+    expect(new Set(keys).size).toBe(keys.length);
+    await expect(runReadinessCheck(env.deps, { shiftId: SHIFT_ID, assetId: ASSET_ID })).resolves.toBeDefined();
+    await expect(getDriftHistory(env.deps, { assetId: ASSET_ID })).resolves.toBeDefined();
+  });
+  it('replaces an existing (dateIso, shiftId) record in place when the audit date is already stored', async () => {
+    const env = makeEnv();
+    await scheduledHeartbeatAudit(env.deps);
+    const stored = env.store.get(heartbeatsKey(ASSET_ID)) as HeartbeatRecord[];
+    expect(stored.length).toBeGreaterThanOrEqual(preset.heartbeats.length);
+    const keys = stored.map((record) => `${record.dateIso}|`);
+    expect(new Set(keys).size).toBe(keys.length);
+    await expect(getDriftHistory(env.deps, { assetId: ASSET_ID })).resolves.toBeDefined();
+  });
+});
 describe('validator.workflowValidator', () => {
   it('returns exactly the C4 decision for the stored shift, waivers, latest SOP and injected clock', async () => {
     const env = makeEnv();

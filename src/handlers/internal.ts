@@ -270,8 +270,7 @@ export async function auditAndPublish(deps: HandlerDeps, assetId: string, shifts
     auditDateIso,
   });
   if (result.heartbeats.length > 0) {
-    // Append-only: the stored history is re-read above and every stored record is kept, in order.
-    await writeKey(deps, heartbeatsKey(assetId), [...history, ...result.heartbeats], 'append-heartbeats');
+    await writeKey(deps, heartbeatsKey(assetId), upsertHeartbeats(history, result.heartbeats), 'append-heartbeats');
   }
   const published = await callUpstream('publish-report', `Confluence Daily Report ${auditDateIso}`, () =>
     deps.clients.publishDailyReport({ auditDateIso, reportMarkdown: result.reportMarkdown }),
@@ -288,6 +287,16 @@ export async function auditAndPublish(deps: HandlerDeps, assetId: string, shifts
   return outcome;
 }
 
+/** Upsert by (dateIso, shiftId): replace a matching record in place, else append. Never drops a stored record, so C1 never sees a duplicate key. */
+function upsertHeartbeats(history: readonly HeartbeatRecord[], fresh: readonly HeartbeatRecord[]): HeartbeatRecord[] {
+  const merged = [...history];
+  for (const record of fresh) {
+    const index = merged.findIndex((stored) => stored.dateIso === record.dateIso && stored.shiftId === record.shiftId);
+    if (index >= 0) merged[index] = record;
+    else merged.push(record);
+  }
+  return merged;
+}
 /** sensorUpperLimit of the asset's most recent stored heartbeat (later array position wins a date tie), or null with no history. */
 function latestSensorUpperLimit(history: readonly HeartbeatRecord[], assetId: string): number | null {
   let latest: HeartbeatRecord | null = null;
