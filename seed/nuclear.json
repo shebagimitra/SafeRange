@@ -1,0 +1,264 @@
+{
+  "schemaVersion": "1.0",
+  "dataClassification": "synthetic_training_data",
+  "scope": "The equipment, readings, and thresholds are fictional fixtures for isolated training equipment and inert samples. SOPs cover evidence review and shift handover. Status values describe demo records and convey no authorization to operate equipment.",
+  "evaluationDate": "2026-12-21",
+  "timeZone": "UTC",
+  "evaluationRules": {
+    "timestampFormat": "HH:mm:ss on the heartbeat date in UTC",
+    "stepTimestampMeaning": "Time the operator submitted the sign-off",
+    "deadlineComparison": "A sign-off exactly at its deadline is on time.",
+    "delayCalculation": "Subtract the deadline in the heartbeat's recorded SOP version from the sign-off time, with a minimum delay of zero.",
+    "driftRule": {
+      "consecutiveLateShifts": 3,
+      "requireIncreasingDelay": true,
+      "groupBy": [
+        "assetId",
+        "criticalStepId"
+      ]
+    },
+    "revisionRule": "Flag a revision gap when activeShift.sopVersionUsed differs from sop.currentVersion. Use stable step IDs to identify the changed requirement.",
+    "calibrationDueSoonDays": 3,
+    "heartbeatStatuses": [
+      "complete_on_time",
+      "complete_with_late_check"
+    ]
+  },
+  "presetId": "nuclear_power",
+  "industry": "Nuclear Power",
+  "scenario": "Offline instrument training bench representing a steam-generator secondary-side indication panel. All readings are from a room-temperature bench fixture.",
+  "terminologyReference": "https://www.nrc.gov/education-regulatory-research/glossary/secondary-system",
+  "assets": [
+    {
+      "id": "NUC-BENCH-01",
+      "name": "Secondary-Side Indication Training Bench",
+      "type": "Standalone instrumentation training bench",
+      "status": "in_service",
+      "lastCalibrationDate": null,
+      "nextCalibrationDue": null,
+      "ownerRole": "Operations Training Supervisor"
+    },
+    {
+      "id": "NUC-DP-01",
+      "name": "Bench Differential Pressure Transmitter",
+      "type": "Differential pressure transmitter",
+      "status": "minor_maintenance_open",
+      "lastCalibrationDate": "2026-09-08",
+      "nextCalibrationDue": "2027-03-08",
+      "ownerRole": "Instrumentation and Controls Technician"
+    },
+    {
+      "id": "NUC-RTD-01",
+      "name": "Bench Reference Temperature Probe",
+      "type": "RTD reference probe",
+      "status": "in_service",
+      "lastCalibrationDate": "2026-10-12",
+      "nextCalibrationDue": "2027-04-12",
+      "ownerRole": "Metrology Technician"
+    }
+  ],
+  "sop": {
+    "sopId": "NUC-SOP-01",
+    "title": "Secondary-Side Training Bench Shift Evidence Review",
+    "currentVersion": "v2.1",
+    "previousVersion": "v2.0",
+    "currentVersionEffectiveDate": "2026-12-21",
+    "criticalStepId": "N2",
+    "steps": [
+      {
+        "order": 1,
+        "stepId": "N1",
+        "instruction": "Confirm the bench ID and assigned training session on the shift record.",
+        "signoffDeadlineByVersion": {
+          "v2.0": "07:10:00",
+          "v2.1": "07:10:00"
+        },
+        "changedBetweenVersions": false
+      },
+      {
+        "order": 2,
+        "stepId": "N2",
+        "instruction": "Record the bench transmitter's displayed zero differential and sign the evidence entry.",
+        "assetId": "NUC-DP-01",
+        "sensorThreshold": {
+          "readingKey": "benchZeroDifferential",
+          "unit": "kPa",
+          "minInclusive": -0.2,
+          "maxInclusive": 0.2
+        },
+        "signoffDeadlineByVersion": {
+          "v2.0": "07:30:00",
+          "v2.1": "07:20:00"
+        },
+        "critical": true,
+        "changedBetweenVersions": true,
+        "revisionSummary": "Moved the zero-evidence sign-off deadline 10 minutes earlier."
+      },
+      {
+        "order": 3,
+        "stepId": "N3",
+        "instruction": "Record the room-temperature reference probe reading shown on the bench.",
+        "assetId": "NUC-RTD-01",
+        "sensorThreshold": {
+          "readingKey": "benchReferenceTemperature",
+          "unit": "°C",
+          "minInclusive": 18,
+          "maxInclusive": 27
+        },
+        "signoffDeadlineByVersion": {
+          "v2.0": "08:30:00",
+          "v2.1": "08:30:00"
+        },
+        "changedBetweenVersions": false
+      },
+      {
+        "order": 4,
+        "stepId": "N4",
+        "instruction": "Record the owner of any unresolved training bench evidence exception.",
+        "signoffDeadlineByVersion": {
+          "v2.0": "15:00:00",
+          "v2.1": "15:00:00"
+        },
+        "changedBetweenVersions": false
+      }
+    ]
+  },
+  "historicalHeartbeats": [
+    {
+      "date": "2026-12-15",
+      "shiftId": "NUC-201",
+      "assetId": "NUC-BENCH-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "N1": "07:04:00",
+        "N2": "07:20:00",
+        "N3": "08:11:00",
+        "N4": "14:43:00"
+      },
+      "sensorReadings": {
+        "benchZeroDifferential": 0.02,
+        "benchReferenceTemperature": 21.9
+      },
+      "status": "complete_on_time"
+    },
+    {
+      "date": "2026-12-16",
+      "shiftId": "NUC-202",
+      "assetId": "NUC-BENCH-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "N1": "07:06:00",
+        "N2": "07:23:00",
+        "N3": "08:12:00",
+        "N4": "14:45:00"
+      },
+      "sensorReadings": {
+        "benchZeroDifferential": 0.01,
+        "benchReferenceTemperature": 22
+      },
+      "status": "complete_on_time"
+    },
+    {
+      "date": "2026-12-17",
+      "shiftId": "NUC-203",
+      "assetId": "NUC-BENCH-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "N1": "07:05:00",
+        "N2": "07:25:00",
+        "N3": "08:14:00",
+        "N4": "14:44:00"
+      },
+      "sensorReadings": {
+        "benchZeroDifferential": -0.01,
+        "benchReferenceTemperature": 22.2
+      },
+      "status": "complete_on_time"
+    },
+    {
+      "date": "2026-12-18",
+      "shiftId": "NUC-204",
+      "assetId": "NUC-BENCH-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "N1": "07:05:00",
+        "N2": "07:45:00",
+        "N3": "08:15:00",
+        "N4": "14:46:00"
+      },
+      "sensorReadings": {
+        "benchZeroDifferential": 0.02,
+        "benchReferenceTemperature": 22.1
+      },
+      "status": "complete_with_late_check"
+    },
+    {
+      "date": "2026-12-19",
+      "shiftId": "NUC-205",
+      "assetId": "NUC-BENCH-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "N1": "07:04:00",
+        "N2": "07:55:00",
+        "N3": "08:16:00",
+        "N4": "14:47:00"
+      },
+      "sensorReadings": {
+        "benchZeroDifferential": 0.03,
+        "benchReferenceTemperature": 22.3
+      },
+      "status": "complete_with_late_check"
+    },
+    {
+      "date": "2026-12-20",
+      "shiftId": "NUC-206",
+      "assetId": "NUC-BENCH-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "N1": "07:05:00",
+        "N2": "08:10:00",
+        "N3": "08:18:00",
+        "N4": "14:45:00"
+      },
+      "sensorReadings": {
+        "benchZeroDifferential": 0.02,
+        "benchReferenceTemperature": 22.2
+      },
+      "status": "complete_with_late_check"
+    }
+  ],
+  "activeShift": {
+    "shiftId": "NUC-207",
+    "date": "2026-12-21",
+    "batchName": "Secondary-Side Training Bench Session 207",
+    "linkedAssetId": "NUC-BENCH-01",
+    "sopVersionUsed": "v2.0",
+    "maintenanceTickets": [
+      {
+        "externalId": "NUC-MNT-01",
+        "assetId": "NUC-DP-01",
+        "summary": "Replace worn transmitter nameplate fastener",
+        "status": "open",
+        "severity": "minor"
+      }
+    ]
+  },
+  "expectedAssertions": {
+    "driftStepId": "N2",
+    "lateMinutesByDay": [
+      0,
+      0,
+      0,
+      15,
+      25,
+      40
+    ],
+    "driftDetected": true,
+    "revisionGap": true,
+    "changedStepIds": [
+      "N2"
+    ],
+    "calibrationDueSoonAssetIds": [],
+    "historicalSensorThresholdViolations": 0
+  }
+}

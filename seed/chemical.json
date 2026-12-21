@@ -1,0 +1,265 @@
+{
+  "schemaVersion": "1.0",
+  "dataClassification": "synthetic_training_data",
+  "scope": "The equipment, readings, and thresholds are fictional fixtures for isolated training equipment and inert samples. SOPs cover evidence review and shift handover. Status values describe demo records and convey no authorization to operate equipment.",
+  "evaluationDate": "2026-12-21",
+  "timeZone": "UTC",
+  "evaluationRules": {
+    "timestampFormat": "HH:mm:ss on the heartbeat date in UTC",
+    "stepTimestampMeaning": "Time the operator submitted the sign-off",
+    "deadlineComparison": "A sign-off exactly at its deadline is on time.",
+    "delayCalculation": "Subtract the deadline in the heartbeat's recorded SOP version from the sign-off time, with a minimum delay of zero.",
+    "driftRule": {
+      "consecutiveLateShifts": 3,
+      "requireIncreasingDelay": true,
+      "groupBy": [
+        "assetId",
+        "criticalStepId"
+      ]
+    },
+    "revisionRule": "Flag a revision gap when activeShift.sopVersionUsed differs from sop.currentVersion. Use stable step IDs to identify the changed requirement.",
+    "calibrationDueSoonDays": 3,
+    "heartbeatStatuses": [
+      "complete_on_time",
+      "complete_with_late_check"
+    ]
+  },
+  "presetId": "chemical_manufacturing",
+  "industry": "Chemical Manufacturing",
+  "scenario": "Water-only distillation training skid. The handover tracks instrument evidence and one late sign-off.",
+  "assets": [
+    {
+      "id": "CHEM-SKID-01",
+      "name": "Water Distillation Trainer 01",
+      "type": "Instrumented water-only training skid",
+      "status": "in_service",
+      "lastCalibrationDate": null,
+      "nextCalibrationDue": null,
+      "ownerRole": "Training Skid Supervisor"
+    },
+    {
+      "id": "CHEM-TT-01",
+      "name": "Skid Jacket Water Temperature Transmitter",
+      "type": "RTD temperature transmitter",
+      "status": "minor_maintenance_open",
+      "lastCalibrationDate": "2026-06-22",
+      "nextCalibrationDue": "2026-12-22",
+      "ownerRole": "Instrumentation Technician"
+    },
+    {
+      "id": "CHEM-PI-01",
+      "name": "Trainer Differential Pressure Indicator",
+      "type": "Differential pressure indicator",
+      "status": "in_service",
+      "lastCalibrationDate": "2026-10-05",
+      "nextCalibrationDue": "2027-04-05",
+      "ownerRole": "Instrumentation Technician"
+    }
+  ],
+  "sop": {
+    "sopId": "CHEM-SOP-01",
+    "title": "Water Distillation Trainer Shift Evidence Review",
+    "currentVersion": "v2.1",
+    "previousVersion": "v2.0",
+    "currentVersionEffectiveDate": "2026-12-21",
+    "criticalStepId": "C2",
+    "steps": [
+      {
+        "order": 1,
+        "stepId": "C1",
+        "instruction": "Confirm the training skid ID on the shift record.",
+        "signoffDeadlineByVersion": {
+          "v2.0": "08:10:00",
+          "v2.1": "08:10:00"
+        },
+        "changedBetweenVersions": false
+      },
+      {
+        "order": 2,
+        "stepId": "C2",
+        "instruction": "Record the jacket-water temperature transmitter reading and sign the evidence entry.",
+        "assetId": "CHEM-TT-01",
+        "sensorThreshold": {
+          "readingKey": "jacketWaterTemperature",
+          "unit": "°C",
+          "minInclusive": 18,
+          "maxInclusive": 28
+        },
+        "signoffDeadlineByVersion": {
+          "v2.0": "08:30:00",
+          "v2.1": "08:20:00"
+        },
+        "critical": true,
+        "changedBetweenVersions": true,
+        "revisionSummary": "Moved the evidence sign-off deadline 10 minutes earlier."
+      },
+      {
+        "order": 3,
+        "stepId": "C3",
+        "instruction": "Record the differential pressure indicator reading from the trainer's idle verification screen.",
+        "assetId": "CHEM-PI-01",
+        "sensorThreshold": {
+          "readingKey": "idleDifferentialPressure",
+          "unit": "kPa",
+          "minInclusive": -0.5,
+          "maxInclusive": 0.5
+        },
+        "signoffDeadlineByVersion": {
+          "v2.0": "09:30:00",
+          "v2.1": "09:30:00"
+        },
+        "changedBetweenVersions": false
+      },
+      {
+        "order": 4,
+        "stepId": "C4",
+        "instruction": "Review open evidence exceptions and record the handover owner.",
+        "signoffDeadlineByVersion": {
+          "v2.0": "16:00:00",
+          "v2.1": "16:00:00"
+        },
+        "changedBetweenVersions": false
+      }
+    ]
+  },
+  "historicalHeartbeats": [
+    {
+      "date": "2026-12-15",
+      "shiftId": "CHEM-101",
+      "assetId": "CHEM-SKID-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "C1": "08:04:00",
+        "C2": "08:21:00",
+        "C3": "09:10:00",
+        "C4": "15:45:00"
+      },
+      "sensorReadings": {
+        "jacketWaterTemperature": 22.3,
+        "idleDifferentialPressure": 0.1
+      },
+      "status": "complete_on_time"
+    },
+    {
+      "date": "2026-12-16",
+      "shiftId": "CHEM-102",
+      "assetId": "CHEM-SKID-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "C1": "08:05:00",
+        "C2": "08:24:00",
+        "C3": "09:13:00",
+        "C4": "15:44:00"
+      },
+      "sensorReadings": {
+        "jacketWaterTemperature": 22.5,
+        "idleDifferentialPressure": 0
+      },
+      "status": "complete_on_time"
+    },
+    {
+      "date": "2026-12-17",
+      "shiftId": "CHEM-103",
+      "assetId": "CHEM-SKID-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "C1": "08:03:00",
+        "C2": "08:26:00",
+        "C3": "09:12:00",
+        "C4": "15:46:00"
+      },
+      "sensorReadings": {
+        "jacketWaterTemperature": 22.4,
+        "idleDifferentialPressure": 0.1
+      },
+      "status": "complete_on_time"
+    },
+    {
+      "date": "2026-12-18",
+      "shiftId": "CHEM-104",
+      "assetId": "CHEM-SKID-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "C1": "08:06:00",
+        "C2": "08:45:00",
+        "C3": "09:14:00",
+        "C4": "15:47:00"
+      },
+      "sensorReadings": {
+        "jacketWaterTemperature": 22.6,
+        "idleDifferentialPressure": 0
+      },
+      "status": "complete_with_late_check"
+    },
+    {
+      "date": "2026-12-19",
+      "shiftId": "CHEM-105",
+      "assetId": "CHEM-SKID-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "C1": "08:05:00",
+        "C2": "08:55:00",
+        "C3": "09:18:00",
+        "C4": "15:43:00"
+      },
+      "sensorReadings": {
+        "jacketWaterTemperature": 22.3,
+        "idleDifferentialPressure": 0.1
+      },
+      "status": "complete_with_late_check"
+    },
+    {
+      "date": "2026-12-20",
+      "shiftId": "CHEM-106",
+      "assetId": "CHEM-SKID-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "C1": "08:04:00",
+        "C2": "09:10:00",
+        "C3": "09:19:00",
+        "C4": "15:48:00"
+      },
+      "sensorReadings": {
+        "jacketWaterTemperature": 22.5,
+        "idleDifferentialPressure": 0
+      },
+      "status": "complete_with_late_check"
+    }
+  ],
+  "activeShift": {
+    "shiftId": "CHEM-107",
+    "date": "2026-12-21",
+    "batchName": "Water Distillation Trainer Run 107",
+    "linkedAssetId": "CHEM-SKID-01",
+    "sopVersionUsed": "v2.0",
+    "maintenanceTickets": [
+      {
+        "externalId": "CHEM-MNT-01",
+        "assetId": "CHEM-TT-01",
+        "summary": "Replace illegible transmitter identification label",
+        "status": "open",
+        "severity": "minor"
+      }
+    ]
+  },
+  "expectedAssertions": {
+    "driftStepId": "C2",
+    "lateMinutesByDay": [
+      0,
+      0,
+      0,
+      15,
+      25,
+      40
+    ],
+    "driftDetected": true,
+    "revisionGap": true,
+    "changedStepIds": [
+      "C2"
+    ],
+    "calibrationDueSoonAssetIds": [
+      "CHEM-TT-01"
+    ],
+    "historicalSensorThresholdViolations": 0
+  }
+}

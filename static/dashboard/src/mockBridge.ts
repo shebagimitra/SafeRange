@@ -1,53 +1,108 @@
 /**
- * Fixture-backed stand-in for the Forge resolvers. Loaded only when VITE_MOCK_MODE=true.
- * It records simulated events but does no safety math: pass/fail results come from the fixture.
+ * Offline stand-in for the Forge resolvers. Loaded only when VITE_MOCK_MODE=true (bridge.ts imports it dynamically behind that flag,
+ * so production builds drop it together with the seed data).
+ * It runs the real C8 resolvers on in-memory storage over the three raw seeds (chemical, nuclear, explosives) normalized by src/seed/normalize.ts,
+ * so mock results come from the same deterministic code as production. No pass/fail logic is written here.
  */
-import presetFixture from '../../../tests/fixtures/preset.fixture.json';
-import readinessFixture from '../../../tests/fixtures/readiness.fixture.json';
-import type { DashboardState, IndustryPreset, ReadinessReport, ResolverMap, ResolverName } from './types';
+import chemicalSeed from '../../../seed/chemical.json';
+import explosivesSeed from '../../../seed/explosives.json';
+import nuclearSeed from '../../../seed/nuclear.json';
+import {
+  getDashboardState,
+  injectSimulatedEvent,
+  loadDemoPreset,
+  logStepCheck,
+  runReadinessCheck,
+  triggerHeartbeatAudit,
+} from '../../../src/handlers/resolvers';
+import type { AssetStatus } from '../../../src/contracts/asset';
+import type { SopMetadata } from '../../../src/contracts/sop';
+import type { TwgLink } from '../../../src/contracts/twg';
+import { createSeedLoader } from '../../../src/seed/normalize';
+import {
+  assetFallbackKey,
+  sopFallbackKey,
+  twgFallbackKey,
+  type HandlerDeps,
+  type StorageKey,
+} from '../../../src/shared/atlassian-clients';
+import type { ResolverMap, ResolverName } from './types';
 
+/** Fixed demo clock: the seeds' evaluationDate, so calibration and deadlines behave the same on every run. */
+const MOCK_NOW_ISO = '2026-12-21T09:00:00Z';
 const clone = <T,>(value: T): T => structuredClone(value);
+const delay = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
 
-let state: DashboardState = { preset: clone(presetFixture) as IndustryPreset, lastReadiness: null };
+let pending: Promise<HandlerDeps> | null = null;
 
+/** Drops all mock state; the next call starts again on the chemical preset. */
 export function resetMock(): void {
-  state = { preset: clone(presetFixture) as IndustryPreset, lastReadiness: null };
+  pending = null;
 }
 
-const delay = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
+function createDeps(): HandlerDeps {
+  const store = new Map<StorageKey, unknown>();
+  // Clients serve what loadDemoPreset registered in storage, as the live JSM / Confluence / Teamwork Graph lookups would.
+  const registered = <T,>(key: StorageKey): Promise<T | null> => {
+    const value = store.get(key);
+    return Promise.resolve(value === undefined ? null : (clone(value) as T));
+  };
+  let published = 0;
+  return {
+    storage: {
+      get: (key) => Promise.resolve(clone(store.get(key))),
+      set: (key, value) => {
+        store.set(key, clone(value));
+        return Promise.resolve();
+      },
+    },
+    clients: {
+      getAssetStatus: (assetId) => registered<AssetStatus>(assetFallbackKey(assetId)),
+      getSopMetadata: (sopId) => registered<SopMetadata>(sopFallbackKey(sopId)),
+      getTwgLinks: (assetId) => registered<TwgLink[]>(twgFallbackKey(assetId)),
+      publishDailyReport: ({ auditDateIso }) => {
+        published += 1;
+        return Promise.resolve({ pageId: `mock-page-${published}`, url: `https://saferange-demo.atlassian.net/wiki/reports/${auditDateIso}` });
+      },
+    },
+    clock: { nowIso: () => MOCK_NOW_ISO },
+    ids: { nextId: (prefix) => `${prefix}-mock` },
+    seeds: createSeedLoader({ chemical: chemicalSeed, nuclear: nuclearSeed, explosives: explosivesSeed }),
+  };
+}
+
+function ensureDeps(): Promise<HandlerDeps> {
+  pending ??= (async () => {
+    const deps = createDeps();
+    await loadDemoPreset(deps, { presetId: 'chemical' });
+    return deps;
+  })();
+  return pending;
+}
 
 export async function mockInvoke<N extends ResolverName>(
   name: N,
   payload?: ResolverMap[N]['req'],
 ): Promise<ResolverMap[N]['res']> {
   await delay();
-  const result: unknown = handle(name, payload);
+  const deps = await ensureDeps();
+  const result: unknown = await handle(deps, name, payload);
   return clone(result) as ResolverMap[N]['res'];
 }
 
-function handle(name: ResolverName, payload: unknown): unknown {
+function handle(deps: HandlerDeps, name: ResolverName, payload: unknown): Promise<unknown> {
   switch (name) {
     case 'getDashboardState':
-      return state;
+      return getDashboardState(deps);
     case 'runReadinessCheck':
-      state = { ...state, lastReadiness: clone(readinessFixture) as ReadinessReport };
-      return state.lastReadiness;
-    case 'loadDemoPreset': {
-      const { presetId } = payload as ResolverMap['loadDemoPreset']['req'];
-      if (presetId !== presetFixture.presetId) {
-        throw new Error(`FIXTURE: mock mode only ships the "${presetFixture.presetId}" preset, not "${presetId}"`);
-      }
-      resetMock();
-      return state;
-    }
-    case 'injectSimulatedEvent': {
-      const { event } = payload as ResolverMap['injectSimulatedEvent']['req'];
-      // Mock mode cannot recompute readiness; it only acknowledges the event.
-      state = { ...state, lastReadiness: null };
-      void event;
-      return state;
-    }
+      return runReadinessCheck(deps, payload);
+    case 'loadDemoPreset':
+      return loadDemoPreset(deps, payload);
+    case 'logStepCheck':
+      return logStepCheck(deps, payload);
+    case 'injectSimulatedEvent':
+      return injectSimulatedEvent(deps, payload);
     case 'triggerHeartbeatAudit':
-      return { message: 'FIXTURE: heartbeat audit recorded for the mock asset' };
+      return triggerHeartbeatAudit(deps, payload);
   }
 }

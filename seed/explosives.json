@@ -1,0 +1,265 @@
+{
+  "schemaVersion": "1.0",
+  "dataClassification": "synthetic_training_data",
+  "scope": "The equipment, readings, and thresholds are fictional fixtures for isolated training equipment and inert samples. SOPs cover evidence review and shift handover. Status values describe demo records and convey no authorization to operate equipment.",
+  "evaluationDate": "2026-12-21",
+  "timeZone": "UTC",
+  "evaluationRules": {
+    "timestampFormat": "HH:mm:ss on the heartbeat date in UTC",
+    "stepTimestampMeaning": "Time the operator submitted the sign-off",
+    "deadlineComparison": "A sign-off exactly at its deadline is on time.",
+    "delayCalculation": "Subtract the deadline in the heartbeat's recorded SOP version from the sign-off time, with a minimum delay of zero.",
+    "driftRule": {
+      "consecutiveLateShifts": 3,
+      "requireIncreasingDelay": true,
+      "groupBy": [
+        "assetId",
+        "criticalStepId"
+      ]
+    },
+    "revisionRule": "Flag a revision gap when activeShift.sopVersionUsed differs from sop.currentVersion. Use stable step IDs to identify the changed requirement.",
+    "calibrationDueSoonDays": 3,
+    "heartbeatStatuses": [
+      "complete_on_time",
+      "complete_with_late_check"
+    ]
+  },
+  "presetId": "energetics_manufacturing",
+  "industry": "Explosives and Energetics Manufacturing",
+  "scenario": "Separate quality-training bay with an unheated cabinet and inert witness samples. The environmental readings describe the training room.",
+  "assets": [
+    {
+      "id": "ENG-CAB-01",
+      "name": "Inert Sample Handover Cabinet",
+      "type": "Unheated training storage cabinet",
+      "status": "in_service",
+      "lastCalibrationDate": null,
+      "nextCalibrationDue": null,
+      "ownerRole": "Quality Training Supervisor"
+    },
+    {
+      "id": "ENG-RH-01",
+      "name": "Training Bay Relative Humidity Logger",
+      "type": "Digital relative humidity logger",
+      "status": "minor_maintenance_open",
+      "lastCalibrationDate": "2026-06-24",
+      "nextCalibrationDue": "2026-12-24",
+      "ownerRole": "Metrology Technician"
+    },
+    {
+      "id": "ENG-TEMP-01",
+      "name": "Training Bay Reference Thermometer",
+      "type": "Digital ambient thermometer",
+      "status": "in_service",
+      "lastCalibrationDate": "2026-10-02",
+      "nextCalibrationDue": "2027-04-02",
+      "ownerRole": "Quality Technician"
+    }
+  ],
+  "sop": {
+    "sopId": "ENG-SOP-01",
+    "title": "Inert Sample Training Bay Shift Evidence Review",
+    "currentVersion": "v2.1",
+    "previousVersion": "v2.0",
+    "currentVersionEffectiveDate": "2026-12-21",
+    "criticalStepId": "E2",
+    "steps": [
+      {
+        "order": 1,
+        "stepId": "E1",
+        "instruction": "Match the inert witness sample IDs and cabinet ID to the training manifest.",
+        "signoffDeadlineByVersion": {
+          "v2.0": "09:10:00",
+          "v2.1": "09:10:00"
+        },
+        "changedBetweenVersions": false
+      },
+      {
+        "order": 2,
+        "stepId": "E2",
+        "instruction": "Record the training-room humidity logger reading and sign the evidence entry.",
+        "assetId": "ENG-RH-01",
+        "sensorThreshold": {
+          "readingKey": "trainingRoomRelativeHumidity",
+          "unit": "% RH",
+          "minInclusive": 35,
+          "maxInclusive": 65
+        },
+        "signoffDeadlineByVersion": {
+          "v2.0": "09:30:00",
+          "v2.1": "09:20:00"
+        },
+        "critical": true,
+        "changedBetweenVersions": true,
+        "revisionSummary": "Moved the humidity evidence sign-off deadline 10 minutes earlier."
+      },
+      {
+        "order": 3,
+        "stepId": "E3",
+        "instruction": "Record ambient temperature from the reference thermometer.",
+        "assetId": "ENG-TEMP-01",
+        "sensorThreshold": {
+          "readingKey": "trainingRoomTemperature",
+          "unit": "°C",
+          "minInclusive": 18,
+          "maxInclusive": 27
+        },
+        "signoffDeadlineByVersion": {
+          "v2.0": "10:30:00",
+          "v2.1": "10:30:00"
+        },
+        "changedBetweenVersions": false
+      },
+      {
+        "order": 4,
+        "stepId": "E4",
+        "instruction": "Reconcile the inert sample manifest and record the owner of any evidence exception.",
+        "signoffDeadlineByVersion": {
+          "v2.0": "17:00:00",
+          "v2.1": "17:00:00"
+        },
+        "changedBetweenVersions": false
+      }
+    ]
+  },
+  "historicalHeartbeats": [
+    {
+      "date": "2026-12-15",
+      "shiftId": "ENG-301",
+      "assetId": "ENG-CAB-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "E1": "09:04:00",
+        "E2": "09:19:00",
+        "E3": "10:11:00",
+        "E4": "16:45:00"
+      },
+      "sensorReadings": {
+        "trainingRoomRelativeHumidity": 47.2,
+        "trainingRoomTemperature": 22.1
+      },
+      "status": "complete_on_time"
+    },
+    {
+      "date": "2026-12-16",
+      "shiftId": "ENG-302",
+      "assetId": "ENG-CAB-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "E1": "09:05:00",
+        "E2": "09:22:00",
+        "E3": "10:12:00",
+        "E4": "16:44:00"
+      },
+      "sensorReadings": {
+        "trainingRoomRelativeHumidity": 48.1,
+        "trainingRoomTemperature": 22.4
+      },
+      "status": "complete_on_time"
+    },
+    {
+      "date": "2026-12-17",
+      "shiftId": "ENG-303",
+      "assetId": "ENG-CAB-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "E1": "09:06:00",
+        "E2": "09:26:00",
+        "E3": "10:13:00",
+        "E4": "16:43:00"
+      },
+      "sensorReadings": {
+        "trainingRoomRelativeHumidity": 47.8,
+        "trainingRoomTemperature": 22.3
+      },
+      "status": "complete_on_time"
+    },
+    {
+      "date": "2026-12-18",
+      "shiftId": "ENG-304",
+      "assetId": "ENG-CAB-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "E1": "09:04:00",
+        "E2": "09:45:00",
+        "E3": "10:15:00",
+        "E4": "16:46:00"
+      },
+      "sensorReadings": {
+        "trainingRoomRelativeHumidity": 48.4,
+        "trainingRoomTemperature": 22.5
+      },
+      "status": "complete_with_late_check"
+    },
+    {
+      "date": "2026-12-19",
+      "shiftId": "ENG-305",
+      "assetId": "ENG-CAB-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "E1": "09:05:00",
+        "E2": "09:55:00",
+        "E3": "10:16:00",
+        "E4": "16:47:00"
+      },
+      "sensorReadings": {
+        "trainingRoomRelativeHumidity": 49,
+        "trainingRoomTemperature": 22.6
+      },
+      "status": "complete_with_late_check"
+    },
+    {
+      "date": "2026-12-20",
+      "shiftId": "ENG-306",
+      "assetId": "ENG-CAB-01",
+      "sopVersionUsed": "v2.0",
+      "stepTimestamps": {
+        "E1": "09:05:00",
+        "E2": "10:10:00",
+        "E3": "10:18:00",
+        "E4": "16:49:00"
+      },
+      "sensorReadings": {
+        "trainingRoomRelativeHumidity": 48.6,
+        "trainingRoomTemperature": 22.5
+      },
+      "status": "complete_with_late_check"
+    }
+  ],
+  "activeShift": {
+    "shiftId": "ENG-307",
+    "date": "2026-12-21",
+    "batchName": "Inert Sample Handover Exercise 307",
+    "linkedAssetId": "ENG-CAB-01",
+    "sopVersionUsed": "v2.0",
+    "maintenanceTickets": [
+      {
+        "externalId": "ENG-MNT-01",
+        "assetId": "ENG-RH-01",
+        "summary": "Replace cracked logger mounting clip",
+        "status": "open",
+        "severity": "minor"
+      }
+    ]
+  },
+  "expectedAssertions": {
+    "driftStepId": "E2",
+    "lateMinutesByDay": [
+      0,
+      0,
+      0,
+      15,
+      25,
+      40
+    ],
+    "driftDetected": true,
+    "revisionGap": true,
+    "changedStepIds": [
+      "E2"
+    ],
+    "calibrationDueSoonAssetIds": [
+      "ENG-RH-01"
+    ],
+    "historicalSensorThresholdViolations": 0
+  }
+}
