@@ -318,7 +318,7 @@ describe('Workflow Gate & Time-Limited Waivers', () => {
     await waitFor(() => expect(screen.getByTestId('gate-verdict')).toHaveTextContent('BLOCKED'));
     expect(within(strip).getByRole('list', { name: 'Blocking reasons' }).textContent).toContain('Required step C1 ');
     expect(screen.getByTestId('gate-applied')).toHaveTextContent('Applied waivers: none');
-    expect(screen.getByText(/Demo Actor Mode/)).toHaveTextContent('live Jira group lookup connects in Phase P6');
+    expect(screen.getByText(/Demo Actor Mode — personas/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Line Operator \(op-1, roles: \[\]\)/, pressed: true })).toBeInTheDocument();
 
     // Reason too short: blocked client-side, no resolver call.
@@ -366,5 +366,68 @@ describe('Workflow Gate & Time-Limited Waivers', () => {
     const logged = (errorSpy.mock.calls as unknown[][]).map((c) => JSON.parse(String(c[0])) as { component: string; meta: { code: string } });
     expect(logged.map((l: { component: string; meta: { code: string } }) => [l.component, l.meta.code])).toEqual([['C5', 'SELF_APPROVAL'], ['C5', 'ROLE_REQUIRED']]);
     expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('Live Jira Identity shows the real actor and sends actorMode LIVE_JIRA without trusting client roles', async () => {
+    const user = userEvent.setup();
+    const sent: Record<string, unknown>[] = [];
+    spyBridge({
+      getCurrentActor: () => Promise.resolve({ accountId: 'acc-live-9', displayName: 'Ada Live', groups: ['safety-officers'], isSafetyOfficer: true }),
+      requestWaiver: (payload) => {
+        sent.push(payload as Record<string, unknown>);
+        const p = payload as { stepId: string; reason: string };
+        return Promise.resolve({ waiverId: 'W-live-1', shiftId: 'CHEM-107', stepId: p.stepId, reason: p.reason, requestedBy: 'acc-live-9', status: 'PENDING', approvedBy: null, expiresAtIso: null });
+      },
+    });
+    render(<App />);
+    await ready();
+    await user.click(screen.getByRole('button', { name: 'Live Jira Identity' }));
+    const identity = await screen.findByTestId('live-identity');
+    await waitFor(() => expect(identity).toHaveTextContent('Ada Live'));
+    expect(identity).toHaveTextContent('acc-live-9');
+    expect(screen.getByTestId('live-group-badge')).toHaveTextContent('safety-officers');
+    await user.type(screen.getByLabelText(/Reason/), 'Sensor offline for calibration');
+    await user.click(screen.getByRole('button', { name: 'Request Waiver' }));
+    await screen.findByRole('list', { name: 'Waivers' });
+    expect(sent[0]).toMatchObject({ actorMode: 'LIVE_JIRA', requestedBy: 'acc-live-9' });
+    await user.click(screen.getByRole('button', { name: 'Demo Actor Mode' }));
+    expect(screen.getByRole('button', { name: /Line Operator \(op-1/ })).toBeInTheDocument();
+  });
+
+  it('shows an inline warning when getCurrentActor fails and Demo Actor Mode keeps working', async () => {
+    const user = userEvent.setup();
+    spyBridge({ getCurrentActor: () => Promise.reject(new Error('[C8:jira-identity] JIRA_IDENTITY_FAILED: HTTP 401')) });
+    render(<App />);
+    await ready();
+    await user.click(screen.getByRole('button', { name: 'Live Jira Identity' }));
+    expect(await screen.findByTestId('live-identity-error')).toHaveTextContent('JIRA_IDENTITY_FAILED');
+    await user.type(screen.getByLabelText(/Reason/), 'Sensor offline for calibration');
+    await user.click(screen.getByRole('button', { name: 'Request Waiver' }));
+    expect(await screen.findByText(/Live Jira identity is not available/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Demo Actor Mode' }));
+    await user.click(screen.getByRole('button', { name: 'Request Waiver' }));
+    expect(await screen.findByRole('list', { name: 'Waivers' })).toBeInTheDocument();
+  });
+
+  it('renders a new-tab Open Published Confluence Report link for an https publishedUrl only', async () => {
+    const user = userEvent.setup();
+    spyBridge({ triggerHeartbeatAudit: () => Promise.resolve({ message: 'Audit done.', publishedUrl: 'https://acme.atlassian.net/wiki/spaces/SR/pages/1' }) });
+    render(<App />);
+    await ready();
+    await user.click(screen.getByRole('button', { name: 'Run Heartbeat Audit' }));
+    const link = await screen.findByRole('link', { name: 'Open Published Confluence Report' });
+    expect(link).toHaveAttribute('href', 'https://acme.atlassian.net/wiki/spaces/SR/pages/1');
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+  });
+
+  it('shows no report link when publishedUrl is not https', async () => {
+    const user = userEvent.setup();
+    spyBridge({ triggerHeartbeatAudit: () => Promise.resolve({ message: 'Audit done.', publishedUrl: 'urn:saferange:unpublished:x' }) });
+    render(<App />);
+    await ready();
+    await user.click(screen.getByRole('button', { name: 'Run Heartbeat Audit' }));
+    await screen.findByText('Heartbeat audit complete');
+    expect(screen.queryByRole('link', { name: 'Open Published Confluence Report' })).not.toBeInTheDocument();
   });
 });

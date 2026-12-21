@@ -29,7 +29,7 @@ import {
   type HandlerDeps,
   type StorageKey,
 } from '../../../src/shared/atlassian-clients';
-import type { ResolverMap, ResolverName } from './types';
+import type { CurrentActor, ResolverMap, ResolverName } from './types';
 
 /** Fixed demo clock: the seeds' evaluationDate, so calibration and deadlines behave the same on every run. */
 const MOCK_NOW_ISO = '2026-12-21T09:00:00Z';
@@ -37,10 +37,19 @@ const clone = <T,>(value: T): T => structuredClone(value);
 const delay = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
 
 let pending: Promise<HandlerDeps> | null = null;
+let lastPublishedUrl: string | undefined;
+/** Clearly labeled stand-in for the live Jira identity (the real one comes from the getCurrentActor resolver). */
+export const MOCK_JIRA_ACTOR: CurrentActor = {
+  accountId: 'mock-account-0001',
+  displayName: 'MOCK Jira User (offline demo)',
+  groups: ['safety-officers'],
+  isSafetyOfficer: true,
+};
 
 /** Drops all mock state; the next call starts again on the chemical preset. */
 export function resetMock(): void {
   pending = null;
+  lastPublishedUrl = undefined;
 }
 
 function createDeps(): HandlerDeps {
@@ -66,7 +75,8 @@ function createDeps(): HandlerDeps {
       getTwgLinks: (assetId) => registered<TwgLink[]>(twgFallbackKey(assetId)),
       publishDailyReport: ({ auditDateIso }) => {
         published += 1;
-        return Promise.resolve({ pageId: `mock-page-${published}`, url: `https://saferange-demo.atlassian.net/wiki/reports/${auditDateIso}` });
+        lastPublishedUrl = `https://saferange-demo.atlassian.net/wiki/reports/${auditDateIso}`;
+        return Promise.resolve({ pageId: `mock-page-${published}`, url: lastPublishedUrl });
       },
     },
     clock: { nowIso: () => MOCK_NOW_ISO },
@@ -100,10 +110,18 @@ export async function mockInvoke<N extends ResolverName>(
   return clone(result) as ResolverMap[N]['res'];
 }
 
+/** Mirrors src/index.ts applyActorMode: LIVE_JIRA replaces client identity with the (mock) Jira actor; the flag itself never reaches the strict C8 schema. */
+function withActor(payload: unknown, live: Record<string, unknown>): unknown {
+  if (typeof payload !== 'object' || payload === null) return payload;
+  const { actorMode, ...rest } = payload as Record<string, unknown>;
+  return actorMode === 'LIVE_JIRA' ? { ...rest, ...live } : rest;
+}
 function handle(deps: HandlerDeps, name: ResolverName, payload: unknown): Promise<unknown> {
   switch (name) {
     case 'getDashboardState':
       return getDashboardState(deps);
+    case 'getCurrentActor':
+      return Promise.resolve(MOCK_JIRA_ACTOR);
     case 'runReadinessCheck':
       return runReadinessCheck(deps, payload);
     case 'loadDemoPreset':
@@ -113,11 +131,11 @@ function handle(deps: HandlerDeps, name: ResolverName, payload: unknown): Promis
     case 'injectSimulatedEvent':
       return injectSimulatedEvent(deps, payload);
     case 'triggerHeartbeatAudit':
-      return triggerHeartbeatAudit(deps, payload);
+      return triggerHeartbeatAudit(deps, payload).then((summary) => (lastPublishedUrl === undefined ? summary : { ...summary, publishedUrl: lastPublishedUrl }));
     case 'requestWaiver':
-      return requestWaiver(deps, payload);
+      return requestWaiver(deps, withActor(payload, { requestedBy: MOCK_JIRA_ACTOR.accountId }));
     case 'approveWaiver':
-      return approveWaiver(deps, payload);
+      return approveWaiver(deps, withActor(payload, { approverId: MOCK_JIRA_ACTOR.accountId, approverRoles: ['SAFETY_OFFICER'] }));
     case 'checkWorkflowGate':
       return checkWorkflowGate(deps, payload);
   }

@@ -18,7 +18,18 @@ export interface DashboardState {
 
 export interface HeartbeatAuditSummary {
   message: string;
+  /** https link of the published Confluence Daily Report (added by the resolver entrypoint, absent when none was published). */
+  publishedUrl?: string;
 }
+/** Jira identity of the signed-in user, resolved server-side by the getCurrentActor resolver. */
+export interface CurrentActor {
+  accountId: string;
+  displayName: string;
+  groups: string[];
+  isSafetyOfficer: boolean;
+}
+/** LIVE_JIRA: the backend resolves the actor from Jira and ignores client identity/roles. DEMO_ACTOR (default): payload identity is used as sent. */
+export type ActorMode = 'LIVE_JIRA' | 'DEMO_ACTOR';
 
 /** Payload of the logStepCheck resolver (src/handlers/resolvers.ts LogStepPayloadSchema): all keys required, no extras. */
 export interface LogStepPayload {
@@ -37,6 +48,7 @@ export interface RequestWaiverPayload {
   stepId: string;
   reason: string;
   requestedBy: string;
+  actorMode?: ActorMode;
 }
 /** Payload of the approveWaiver resolver (C8 ApproveWaiverPayloadSchema): all keys required, no extras. */
 export interface ApproveWaiverPayload {
@@ -45,10 +57,12 @@ export interface ApproveWaiverPayload {
   approverId: string;
   approverRoles: string[];
   durationMinutes: number;
+  actorMode?: ActorMode;
 }
 /** Resolver names and their request/response shapes. VERIFY against C8 (Blueprint 6.3). */
 export interface ResolverMap {
   getDashboardState: { req: undefined; res: DashboardState };
+  getCurrentActor: { req: undefined; res: CurrentActor };
   runReadinessCheck: { req: { shiftId: string; assetId: string }; res: ReadinessReport };
   loadDemoPreset: { req: { presetId: PresetId }; res: DashboardState };
   logStepCheck: { req: LogStepPayload; res: LogStepResponse };

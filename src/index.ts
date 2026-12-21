@@ -3,7 +3,7 @@
  * INPUT: Forge invocation payloads and events (resolver { payload }, Rovo action inputs, Jira validator event, scheduled trigger).
  * OUTPUT: Resolver definitions and thin wrappers that return exactly what the matching src/handlers/* function returns.
  * CALLED BY: Forge runtime via manifest.yml function handlers (index.handler, index.shiftWorkflowValidator, index.heartbeatTrigger, index.rovoRunReadinessCheck, index.rovoGetDriftHistory).
- * CALLS: @forge/resolver, src/handlers/{resolvers,rovo,trigger}.ts, src/forge/runtime.ts. No business logic here.
+ * CALLS: @forge/resolver, src/handlers/{resolvers,rovo,trigger}.ts, src/forge/{runtime,jiraClient}.ts. No business logic here.
  * IF IT BREAKS CHECK: tests/handlers/forge-entry.test.ts and manifest.yml function names.
  */
 import Resolver from '@forge/resolver';
@@ -13,6 +13,7 @@ import {
   withActiveDefaults,
   type ValidatorResponse,
 } from './forge/runtime';
+import { fetchCurrentJiraActor, type CurrentJiraActor } from './forge/jiraClient';
 import type { HandlerDeps } from './shared/atlassian-clients';
 import type { DriftAssessment } from './contracts/drift';
 import type { ReadinessReport } from './contracts/readiness';
@@ -84,16 +85,55 @@ async function resolveRovoIds(deps: HandlerDeps, payload: unknown, keys: readonl
   }
   return resolved;
 }
+/**
+ * Actor resolution for waiver resolvers. LIVE_JIRA: the actor comes from Jira server-side and any client-supplied identity/role keys are discarded.
+ * DEMO_ACTOR or omitted: the payload passes through unchanged apart from the actorMode flag itself. Any other actorMode value is left in the payload so C8's strict schema rejects it.
+ * IN: payload: unknown; identity: maps the Jira actor to the payload keys it owns. OUT: payload for the C8 handler.
+ * FAILS-WITH: SafeRangeError('C8', 'jira-identity', 'JIRA_IDENTITY_FAILED') in LIVE_JIRA mode when the lookup fails.
+ */
+async function applyActorMode(payload: unknown, identity: (actor: CurrentJiraActor) => Record<string, unknown>): Promise<unknown> {
+  if (!isRecord(payload) || !('actorMode' in payload)) {
+    return payload;
+  }
+  const { actorMode, ...rest } = payload;
+  if (actorMode === 'DEMO_ACTOR' || actorMode === undefined) {
+    return rest;
+  }
+  if (actorMode !== 'LIVE_JIRA') {
+    return payload;
+  }
+  const clean = Object.fromEntries(Object.entries(rest).filter(([key]) => !['requestedBy', 'approverId', 'approverRoles'].includes(key)));
+  return { ...clean, ...identity(await fetchCurrentJiraActor()) };
+}
+
 const resolver = new Resolver();
 resolver.define('getDashboardState', () => getDashboardState(createHandlerDeps()));
 resolver.define('runReadinessCheck', ({ payload }: ResolverRequest) => runReadinessCheck(createHandlerDeps(), payload));
 resolver.define('logStepCheck', ({ payload }: ResolverRequest) => logStepCheck(createHandlerDeps(), payload));
-resolver.define('triggerHeartbeatAudit', ({ payload }: ResolverRequest) => triggerHeartbeatAudit(createHandlerDeps(), payload));
+resolver.define('triggerHeartbeatAudit', async ({ payload }: ResolverRequest) => {
+  const deps = createHandlerDeps();
+  let publishedUrl: string | undefined;
+  const publish = deps.clients.publishDailyReport.bind(deps.clients);
+  deps.clients.publishDailyReport = async (input) => {
+    const published = await publish(input);
+    publishedUrl = published.url;
+    return published;
+  };
+  const summary = await triggerHeartbeatAudit(deps, payload);
+  return publishedUrl === undefined ? summary : { ...summary, publishedUrl };
+});
 resolver.define('loadDemoPreset', ({ payload }: ResolverRequest) => loadDemoPreset(createHandlerDeps(), payload));
 resolver.define('injectSimulatedEvent', ({ payload }: ResolverRequest) => injectSimulatedEvent(createHandlerDeps(), payload));
-resolver.define('requestWaiver', ({ payload }: ResolverRequest) => requestWaiver(createHandlerDeps(), payload));
-// VERIFY #6: approverRoles comes from the demo actor payload until Phase P6 wires the live Jira safety-officers group lookup API.
-resolver.define('approveWaiver', ({ payload }: ResolverRequest) => approveWaiver(createHandlerDeps(), payload));
+resolver.define('getCurrentActor', () => fetchCurrentJiraActor());
+resolver.define('requestWaiver', async ({ payload }: ResolverRequest) =>
+  requestWaiver(createHandlerDeps(), await applyActorMode(payload, (actor) => ({ requestedBy: actor.accountId }))),
+);
+resolver.define('approveWaiver', async ({ payload }: ResolverRequest) =>
+  approveWaiver(
+    createHandlerDeps(),
+    await applyActorMode(payload, (actor) => ({ approverId: actor.accountId, approverRoles: actor.isSafetyOfficer ? ['SAFETY_OFFICER'] : [] })),
+  ),
+);
 resolver.define('checkWorkflowGate', ({ payload }: ResolverRequest) => checkWorkflowGate(createHandlerDeps(), payload));
 
 /** Dashboard resolver entrypoint (manifest function `resolver`). */

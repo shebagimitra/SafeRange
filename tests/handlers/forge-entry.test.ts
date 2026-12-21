@@ -13,6 +13,22 @@ vi.mock('@forge/kvs', () => ({
   },
 }));
 
+// Confluence is faked: spaces list, empty same-day lookup, then page create.
+vi.mock('@forge/api', () => ({
+  route: (strings: TemplateStringsArray, ...values: unknown[]) =>
+    strings.reduce((acc, part, i) => acc + part + (i < values.length ? encodeURIComponent(String(values[i])) : ''), ''),
+  asUser: () => ({ requestJira: vi.fn() }),
+  asApp: () => ({
+    requestConfluence: vi.fn(async (url: string) => {
+      const body = url.includes('/pages?title=')
+        ? { results: [] }
+        : url.startsWith('/wiki/api/v2/spaces')
+          ? { results: [{ id: '12', key: 'SAFERANGE', type: 'global' }] }
+          : { id: 'page-1', _links: { base: 'https://acme.atlassian.net/wiki', webui: '/spaces/SAFERANGE/pages/1' } };
+      return { ok: true, status: 200, json: async () => body };
+    }),
+  }),
+}));
 import { kvs } from '@forge/kvs';
 import { handler, heartbeatTrigger, rovoGetDriftHistory, rovoRunReadinessCheck, shiftWorkflowValidator } from '../../src/index';
 import { createHandlerDeps } from '../../src/forge/runtime';
@@ -34,6 +50,7 @@ type ResolverFn = (request: { payload?: unknown }) => Promise<unknown>;
 const RESOLVER_NAMES = [
   'approveWaiver',
   'checkWorkflowGate',
+  'getCurrentActor',
   'getDashboardState',
   'injectSimulatedEvent',
   'loadDemoPreset',
@@ -113,13 +130,13 @@ describe('storage adapter', () => {
     expect(kvs.set).toHaveBeenCalledWith('preset:active', { a: 1 });
   });
 
-  it('uses null-returning Atlassian clients and a deterministic report id', async () => {
+  it('uses null-returning lookups and publishes the report through Confluence', async () => {
     const { clients, ids, clock } = createHandlerDeps();
     expect(await clients.getAssetStatus('A')).toBeNull();
     expect(await clients.getSopMetadata('S')).toBeNull();
     expect(await clients.getTwgLinks('A')).toBeNull();
     const published = await clients.publishDailyReport({ auditDateIso: '2026-12-21', reportMarkdown: 'x' });
-    expect(published.pageId).toBe('report-2026-12-21');
+    expect(published).toEqual({ pageId: 'page-1', url: 'https://acme.atlassian.net/wiki/spaces/SAFERANGE/pages/1' });
     expect(ids.nextId('p')).toBe('p-1');
     expect(ids.nextId('p')).toBe('p-2');
     expect(clock.nowIso()).toMatch(/^\d{4}-\d{2}-\d{2}T.*Z$/);
@@ -230,10 +247,10 @@ describe('Rovo actions', () => {
 });
 
 describe('heartbeatTrigger', () => {
-  it('delegates to scheduledHeartbeatAudit: appends the heartbeat history and reports the stub report id', async () => {
+  it('delegates to scheduledHeartbeatAudit: appends the heartbeat history and reports the published page id', async () => {
     await seedActivePreset();
     const outcome = await heartbeatTrigger();
-    expect(outcome.publishedPageId).toMatch(/^report-\d{4}-\d{2}-\d{2}$/);
+    expect(outcome.publishedPageId).toBe('page-1');
     expect(store.has(`heartbeats:${ASSET_ID}`)).toBe(true);
   });
 

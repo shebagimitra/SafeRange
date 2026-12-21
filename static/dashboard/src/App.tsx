@@ -9,7 +9,7 @@ import { Launchpad } from './components/Launchpad';
 import { RovoPanel } from './components/RovoPanel';
 import { Sandbox, sandboxCards, type ActivityEntry, type SandboxCard } from './components/Sandbox';
 import { SwissCheese } from './components/SwissCheese';
-import { Waivers, type DemoActor } from './components/Waivers';
+import { Waivers, type WaiverActor } from './components/Waivers';
 import type { DashboardState, PresetId, ReadinessReport, ValidationDecision } from './types';
 import { errorMessage, isPresetNotFound, timeStamp } from './util';
 
@@ -19,6 +19,7 @@ interface Toast {
   kind: 'ok' | 'audit' | 'info';
   title: string;
   text: string;
+  linkUrl?: string;
 }
 
 export function App() {
@@ -121,19 +122,19 @@ export function App() {
     }
   };
 
-  const requestWaiver = (stepId: string, reason: string, actor: DemoActor) =>
+  const requestWaiver = (stepId: string, reason: string, actor: WaiverActor) =>
     waiverAction(async () => {
       if (!shift) return;
-      const created = await invoke('requestWaiver', { shiftId: shift.shiftId, stepId, reason, requestedBy: actor.id });
+      const created = await invoke('requestWaiver', { shiftId: shift.shiftId, stepId, reason, requestedBy: actor.id, actorMode: actor.mode });
       setState((cur) => (cur ? { ...cur, waivers: [...cur.waivers, created] } : cur));
       addLog(`Waiver ${created.waiverId} requested for step ${stepId} by ${actor.id}`);
       setToast({ kind: 'info', title: 'Waiver requested', text: `${created.waiverId} is PENDING until a second person approves it.` });
     });
 
-  const approveWaiver = (waiverId: string, durationMinutes: number, actor: DemoActor) =>
+  const approveWaiver = (waiverId: string, durationMinutes: number, actor: WaiverActor) =>
     waiverAction(async () => {
       if (!shift) return;
-      const updated = await invoke('approveWaiver', { shiftId: shift.shiftId, waiverId, approverId: actor.id, approverRoles: actor.roles, durationMinutes });
+      const updated = await invoke('approveWaiver', { shiftId: shift.shiftId, waiverId, approverId: actor.id, approverRoles: actor.mode === 'LIVE_JIRA' ? [] : actor.roles, durationMinutes, actorMode: actor.mode });
       setState((cur) => (cur ? { ...cur, waivers: cur.waivers.map((w) => (w.waiverId === updated.waiverId ? updated : w)) } : cur));
       addLog(`Waiver ${waiverId} approved by ${actor.id} for ${durationMinutes} min`);
       setToast({ kind: 'ok', title: 'Waiver approved', text: `${waiverId} approved by ${actor.id} for ${durationMinutes} min.` });
@@ -171,7 +172,7 @@ export function App() {
       const latest = next.preset.heartbeats[next.preset.heartbeats.length - 1];
       setHighlight(latest ? hbKey(latest) : null);
       addLog(`Heartbeat audit: ${res.message}`);
-      setToast({ kind: 'audit', title: 'Heartbeat audit complete', text: res.message });
+      setToast({ kind: 'audit', title: 'Heartbeat audit complete', text: res.message, ...(res.publishedUrl?.startsWith('https://') ? { linkUrl: res.publishedUrl } : {}) });
     });
 
   const inject = (card: SandboxCard) =>
@@ -213,6 +214,9 @@ export function App() {
             <div>
               <strong>{toast.title}</strong>
               <div>{toast.text}</div>
+              {toast.linkUrl && (
+                <a href={toast.linkUrl} target="_blank" rel="noopener noreferrer">Open Published Confluence Report</a>
+              )}
             </div>
             <button className="btn-link" aria-label="Dismiss notification" onClick={() => setToast(null)}>Dismiss</button>
           </div>

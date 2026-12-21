@@ -3,7 +3,7 @@
  * INPUT: the @forge/kvs client, statically imported seed/*.json, and raw Forge payloads or Jira validator events.
  * OUTPUT: HandlerDeps, normalized Rovo payloads, and the Jira workflow validator { result, errorMessage } response.
  * CALLED BY: src/index.ts and tests/handlers/forge-entry.test.ts.
- * CALLS: @forge/kvs, src/seed/normalize.ts, src/handlers/{resolvers,validator}.ts, src/shared/*, seed/{chemical,nuclear,explosives}.json.
+ * CALLS: @forge/kvs, src/forge/confluenceClient.ts, src/seed/normalize.ts, src/handlers/{resolvers,validator}.ts, src/shared/*, seed/{chemical,nuclear,explosives}.json.
  * IF IT BREAKS CHECK: tests/handlers/forge-entry.test.ts and the 'FORGE' log lines.
  */
 import { kvs } from '@forge/kvs';
@@ -11,6 +11,7 @@ import chemicalSeed from '../../seed/chemical.json';
 import explosivesSeed from '../../seed/explosives.json';
 import nuclearSeed from '../../seed/nuclear.json';
 import { getDashboardState } from '../handlers/resolvers';
+import { publishDailyReportToConfluence } from './confluenceClient';
 import { workflowValidator } from '../handlers/validator';
 import { createSeedLoader } from '../seed/normalize';
 import type { AtlassianClients, HandlerDeps, StorageAdapter } from '../shared/atlassian-clients';
@@ -39,26 +40,30 @@ export function createKvsStorage(): StorageAdapter {
   };
 }
 
+/** Asset the daily report covers, read from the C6 report lines "(asset `ID`)"; one audit covers one asset. */
+function assetIdFromReport(reportMarkdown: string): string {
+  const ids = new Set([...reportMarkdown.matchAll(/\(asset `([^`]+)`\)/g)].map((match) => match[1] ?? ''));
+  const [only] = ids;
+  return ids.size === 1 && only !== undefined && only !== '' ? only : 'ALL-ASSETS';
+}
+
 /**
- * Initial Atlassian clients. Asset, SOP and TWG lookups report "no record" so C8 uses the KVS fallback registry that
- * loadDemoPreset fills; the report publisher returns a deterministic id and publishes nothing.
- * Replace each member once VERIFY #1 (Assets), #2 (Teamwork Graph) and #3 (Confluence) are confirmed on the dev site.
+ * Atlassian clients. Asset, SOP and TWG lookups report "no record" so C8 uses the KVS fallback registry that loadDemoPreset fills (until P6.2);
+ * the report publisher writes the Daily Report to Confluence through src/forge/confluenceClient.ts.
+ * VERIFY #1 (Assets) and #2 (Teamwork Graph) remain open.
  * IN: none.
- * OUT: AtlassianClients with null lookups and a stub publishDailyReport.
- * FAILS-WITH: never throws.
+ * OUT: AtlassianClients with null lookups and a live Confluence publishDailyReport.
+ * FAILS-WITH: never throws on creation; publishDailyReport rejects with SafeRangeError('C8', 'publish-report', 'CONFLUENCE_PUBLISH_FAILED').
  */
 export function createAtlassianClients(): AtlassianClients {
   return {
     getAssetStatus: async () => null,
     getSopMetadata: async () => null,
     getTwgLinks: async () => null,
-    publishDailyReport: async ({ auditDateIso }) => {
-      const pageId = `report-${auditDateIso}`;
-      return { pageId, url: `urn:saferange:unpublished:${pageId}` };
-    },
+    publishDailyReport: ({ auditDateIso, reportMarkdown }) =>
+      publishDailyReportToConfluence({ assetId: assetIdFromReport(reportMarkdown), dateIso: auditDateIso, markdown: reportMarkdown }),
   };
 }
-
 /**
  * Build the HandlerDeps used by every Forge function.
  * IN: none.

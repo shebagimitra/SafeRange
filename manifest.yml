@@ -79,7 +79,16 @@ permissions:
   scopes:
     - storage:app
     - read:jira-work
+    - read:jira-user
+    - read:space:confluence
+    - read:page:confluence
+    - write:page:confluence
 app:
+  compatibility:
+    jira:
+      required: true
+    confluence:
+      required: false
   runtime:
     name: nodejs24.x
   id: ari:cloud:ecosystem::app/4e885039-f09e-4fa1-810c-0fa5d8f2f1dd

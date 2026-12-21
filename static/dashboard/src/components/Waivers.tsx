@@ -1,5 +1,7 @@
-import { useState } from 'react';
-import type { ShiftRecord, ValidationDecision, WaiverRecord } from '../types';
+import { useEffect, useState } from 'react';
+import { invoke } from '../bridge';
+import type { ActorMode, CurrentActor, ShiftRecord, ValidationDecision, WaiverRecord } from '../types';
+import { errorMessage } from '../util';
 
 export interface DemoActor {
   id: string;
@@ -7,7 +9,12 @@ export interface DemoActor {
   roles: string[];
 }
 
-/** Demo personas. The live Jira group lookup replaces these in Phase P6. */
+/** Actor sent with a waiver call. In LIVE_JIRA mode the backend ignores id and roles and resolves the Jira user itself. */
+export interface WaiverActor extends DemoActor {
+  mode: ActorMode;
+}
+
+/** Demo personas, used only in Demo Actor Mode. */
 export const DEMO_ACTORS: DemoActor[] = [
   { id: 'op-1', label: 'Line Operator', roles: [] },
   { id: 'op-2', label: 'Line Operator 2', roles: [] },
@@ -25,8 +32,8 @@ interface Props {
   busy: boolean;
   onRecheck: () => void;
   /** Resolves to an error message, or null on success. */
-  onRequest: (stepId: string, reason: string, actor: DemoActor) => Promise<string | null>;
-  onApprove: (waiverId: string, durationMinutes: number, actor: DemoActor) => Promise<string | null>;
+  onRequest: (stepId: string, reason: string, actor: WaiverActor) => Promise<string | null>;
+  onApprove: (waiverId: string, durationMinutes: number, actor: WaiverActor) => Promise<string | null>;
 }
 
 const stamp = (iso: string | null): string => (iso === null ? 'Set on approval' : `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`);
@@ -39,13 +46,48 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
   const [durations, setDurations] = useState<Record<string, number>>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
-  const actor = DEMO_ACTORS.find((a) => a.id === actorId) ?? DEMO_ACTORS[0]!;
+  const [mode, setMode] = useState<ActorMode>('DEMO_ACTOR');
+  const [live, setLive] = useState<CurrentActor | null>(null);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [liveLoading, setLiveLoading] = useState(false);
+  const demoActor = DEMO_ACTORS.find((a) => a.id === actorId) ?? DEMO_ACTORS[0]!;
+  // Live roles are shown for information only; the backend recomputes them from Jira.
+  const actor: WaiverActor | null =
+    mode === 'LIVE_JIRA'
+      ? live === null
+        ? null
+        : { mode, id: live.accountId, label: live.displayName, roles: live.isSafetyOfficer ? ['SAFETY_OFFICER'] : [] }
+      : { mode, ...demoActor };
+
+  useEffect(() => {
+    if (mode !== 'LIVE_JIRA') return;
+    let cancelled = false;
+    setLiveLoading(true);
+    setLiveError(null);
+    void invoke('getCurrentActor')
+      .then((result) => {
+        if (!cancelled) setLive(result);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setLive(null);
+          setLiveError(errorMessage(err));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLiveLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode]);
   const selectedStep = shift.steps.some((s) => s.stepId === stepId) ? stepId : (shift.steps[0]?.stepId ?? '');
 
   const submit = async () => {
     setPanelError(null);
     if (selectedStep === '') return setFormError('Pick a step.');
     if (reason.trim().length < MIN_REASON) return setFormError(`Reason must be at least ${MIN_REASON} characters.`);
+    if (actor === null) return setFormError('Live Jira identity is not available. Switch to Demo Actor Mode or retry.');
     setFormError(null);
     const error = await onRequest(selectedStep, reason.trim(), actor);
     if (error === null) setReason('');
@@ -54,6 +96,7 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
 
   const approve = async (waiverId: string) => {
     setPanelError(null);
+    if (actor === null) return setPanelError('Live Jira identity is not available. Switch to Demo Actor Mode or retry.');
     const error = await onApprove(waiverId, durations[waiverId] ?? DURATIONS[1]!, actor);
     if (error !== null) setPanelError(error);
   };
@@ -83,16 +126,40 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
       </div>
 
       <div className="persona">
-        <p className="demo-label">Demo Actor Mode &mdash; live Jira group lookup connects in Phase P6</p>
-        <div className="segmented segmented-light" role="group" aria-label="Demo actor">
-          {DEMO_ACTORS.map((a) => (
-            <button key={a.id} aria-pressed={a.id === actor.id} onClick={() => setActorId(a.id)}>
-              {a.label} ({a.id}, roles: [{a.roles.map((r) => `"${r}"`).join(', ')}])
-            </button>
-          ))}
+        <div className="segmented segmented-light" role="group" aria-label="Actor mode">
+          <button aria-pressed={mode === 'LIVE_JIRA'} onClick={() => setMode('LIVE_JIRA')}>Live Jira Identity</button>
+          <button aria-pressed={mode === 'DEMO_ACTOR'} onClick={() => setMode('DEMO_ACTOR')}>Demo Actor Mode</button>
         </div>
+        {mode === 'DEMO_ACTOR' ? (
+          <>
+            <p className="demo-label">Demo Actor Mode &mdash; personas are chosen on this screen and are not verified</p>
+            <div className="segmented segmented-light" role="group" aria-label="Demo actor">
+              {DEMO_ACTORS.map((a) => (
+                <button key={a.id} aria-pressed={a.id === demoActor.id} onClick={() => setActorId(a.id)}>
+                  {a.label} ({a.id}, roles: [{a.roles.map((r) => `"${r}"`).join(', ')}])
+                </button>
+              ))}
+            </div>
+          </>
+        ) : (
+          <div data-testid="live-identity">
+            {liveLoading && <p className="muted small">Loading your Jira identity...</p>}
+            {liveError && (
+              <p role="alert" className="form-error" data-testid="live-identity-error">
+                Could not read your Jira identity: {liveError} Demo Actor Mode still works.
+              </p>
+            )}
+            {live && (
+              <p className="small">
+                <strong>{live.displayName}</strong> ({live.accountId}){' '}
+                <span className={`pill ${live.isSafetyOfficer ? 'waiver-APPROVED' : 'waiver-PENDING'}`} data-testid="live-group-badge">
+                  {live.isSafetyOfficer ? 'safety-officers member' : 'not in safety-officers'}
+                </span>
+              </p>
+            )}
+          </div>
+        )}
       </div>
-
       {panelError && (
         <div role="alert" className="waiver-error" data-testid="waiver-error">
           <strong>Waiver rejected:</strong> {panelError}
@@ -119,7 +186,7 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
         </label>
         <button type="submit" className="btn-primary" disabled={busy}>Request Waiver</button>
         {formError && <p className="form-error" role="alert">{formError}</p>}
-        <p className="muted small waiver-as">Requesting as {actor.label} ({actor.id})</p>
+        <p className="muted small waiver-as">{actor ? `Requesting as ${actor.label} (${actor.id})` : ''}</p>
       </form>
 
       {waivers.length === 0 ? (
