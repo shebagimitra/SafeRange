@@ -19,6 +19,7 @@ import type { HandlerDeps } from './shared/atlassian-clients';
 import type { DriftAssessment } from './contracts/drift';
 import type { ReadinessReport } from './contracts/readiness';
 import {
+  acknowledgeLatestSop,
   approveWaiver,
   checkWorkflowGate,
   getDashboardState,
@@ -135,6 +136,7 @@ resolver.define('approveWaiver', async ({ payload }: ResolverRequest) =>
     await applyActorMode(payload, (actor) => ({ approverId: actor.accountId, approverRoles: actor.isSafetyOfficer ? ['SAFETY_OFFICER'] : [] })),
   ),
 );
+resolver.define('acknowledgeLatestSop', ({ payload }: ResolverRequest) => acknowledgeLatestSop(createHandlerDeps(), payload));
 resolver.define('syncSopToConfluence', () => syncActiveSopToConfluence(createHandlerDeps()));
 resolver.define('checkWorkflowGate', ({ payload }: ResolverRequest) => checkWorkflowGate(createHandlerDeps(), payload));
 

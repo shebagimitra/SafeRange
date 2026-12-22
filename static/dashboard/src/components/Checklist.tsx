@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { ShiftRecord } from '../types';
-import { clockTime } from '../util';
+import { clockTime, stepLabel } from '../util';
 
 interface Props {
   shift: ShiftRecord;
@@ -54,6 +54,7 @@ export function Checklist({ shift, changedStepIds, busy, onSignOff }: Props) {
           const body = (
             <>
               <span className="step-id">{step.stepId}</span>
+              {stepLabel(step.stepId) && <span className="step-name">{stepLabel(step.stepId)}</span>}
               {changedStepIds.includes(step.stepId) && <span className="tag tag-rev">Revised in SOP</span>}
               <span className={`tag ${complete ? 'tag-done' : 'tag-open'}`}>{complete ? 'Signed off' : 'Open'}</span>
               <span className="step-line">Due {clockTime(step.scheduledAtIso)}</span>

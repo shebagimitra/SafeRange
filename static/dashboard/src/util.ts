@@ -45,3 +45,46 @@ export function nextVersion(latest: string): string {
   if (!match) return `${latest}.1`;
   return `${match[1] ?? ''}${match[2] ?? '0'}.${Number(match[3]) + 1}`;
 }
+
+/** Short plain-language meaning of each checklist step id in the three demo presets. Display only; never used for pass/fail. */
+const STEP_LABELS: Record<string, string> = {
+  C1: 'Confirm skid ID',
+  C2: 'Record jacket-water temperature',
+  C3: 'Record differential pressure',
+  C4: 'Review open exceptions & handover owner',
+  N1: 'Confirm bench ID & session',
+  N2: 'Record bench transmitter zero',
+  N3: 'Record room-temperature probe',
+  N4: 'Record owner of open exceptions',
+  E1: 'Match sample IDs to manifest',
+  E2: 'Record humidity logger reading',
+  E3: 'Record ambient temperature',
+  E4: 'Reconcile manifest & exception owner',
+};
+/** Readable name for a step id, or '' when the step is not one of the demo steps. */
+export const stepLabel = (stepId: string): string => STEP_LABELS[stepId] ?? '';
+/** "C2" -> "C2 (middle dot) Record jacket-water temperature"; unknown ids stay as they are. */
+export const stepText = (stepId: string): string => (STEP_LABELS[stepId] === undefined ? stepId : `${stepId} \u00b7 ${STEP_LABELS[stepId]}`);
+
+const RPC_PREFIX = /^\s*There was an error invoking the function\s*-\s*/i;
+const FRIENDLY_CODES: Record<string, string> = {
+  SELF_APPROVAL: 'Self-approval blocked: You cannot approve your own waiver request.',
+  ROLE_REQUIRED: 'Safety Officer required: Switch to Safety Officer (or a Jira safety-officers member) to approve.',
+  WAIVER_NOT_PENDING: 'Already decided: Only a PENDING waiver can be approved.',
+  DURATION_INVALID: 'Invalid duration: Pick one of the offered durations.',
+};
+export interface FriendlyError {
+  text: string;
+  /** Machine code kept as a subtle tag so tests and auditors can still inspect it; null when none is present. */
+  code: string | null;
+}
+/** Strips the Forge RPC transport prefix and turns known C5 rejections into plain sentences. Other messages are kept as is. */
+export function friendlyError(raw: string): FriendlyError {
+  const stripped = raw.replace(RPC_PREFIX, '').trim();
+  const code = /\[C\d+:[\w-]+\]\s+([A-Z][A-Z0-9_]+)\b/.exec(stripped)?.[1] ?? Object.keys(FRIENDLY_CODES).find((c) => stripped.includes(c)) ?? null;
+  const known = code === null ? undefined : FRIENDLY_CODES[code];
+  return { text: known ?? stripped, code };
+}
+/** True for an APPROVED waiver whose expiry time has passed (same rule C4 enforces). */
+export const isExpiredApproval = (w: { status: string; expiresAtIso: string | null }, nowMs: number): boolean =>
+  w.status === 'APPROVED' && w.expiresAtIso !== null && Date.parse(w.expiresAtIso) <= nowMs;

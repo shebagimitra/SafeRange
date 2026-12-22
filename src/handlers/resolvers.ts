@@ -84,6 +84,7 @@ const ApproveWaiverPayloadSchema = z.strictObject({
   durationMinutes: FiniteNumber,
 });
 const CheckGatePayloadSchema = z.strictObject({ shiftId: NonEmptyString });
+const AcknowledgeSopPayloadSchema = z.strictObject({ shiftId: NonEmptyString });
 const MAX_ID_ATTEMPTS = 1000;
 
 /**
@@ -303,7 +304,32 @@ export async function checkWorkflowGate(deps: HandlerDeps, payload?: unknown): P
   const { shiftId } = parsePayload(CheckGatePayloadSchema, payload);
   return workflowValidator(deps, { shiftId });
 }
-async function dashboardStateFor(deps: HandlerDeps, preset: IndustryPreset): Promise<DashboardState> {
+/**
+ * Explicit supervisor SOP adoption: records that the stored shift now runs the latest approved SOP revision.
+ * This never bypasses C2 or C4. It only updates `sopVersionUsed`; C2 then compares that version with the latest approved one as usual.
+ * IN: deps: HandlerDeps; payload: unknown ({ shiftId: non-empty string }, no extra keys).
+ * OUT: DashboardState with the updated shift (stored at `shift:<shiftId>`, and mirrored into `preset:active` when it is the active shift).
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); ('C8', 'load-preset', 'PRESET_NOT_FOUND'); ('C8', 'load-shift', 'SHIFT_NOT_FOUND');
+ *             ('C8', 'load-sop', 'SOP_NOT_FOUND' | 'UPSTREAM_FAILED' | 'UPSTREAM_INVALID'); ('C8', 'adopt-sop', 'SHIFT_INVALID'); storage errors from src/handlers/internal.ts.
+ */
+export async function acknowledgeLatestSop(deps: HandlerDeps, payload?: unknown): Promise<DashboardState> {
+  const { shiftId } = parsePayload(AcknowledgeSopPayloadSchema, payload);
+  const preset = await loadActivePreset(deps);
+  const shift = await loadShift(deps, shiftId);
+  const sop = await loadSop(deps, shift.sopId);
+  const parsed = ShiftRecordSchema.safeParse({ ...shift, sopVersionUsed: sop.latestApprovedVersion });
+  if (!parsed.success) {
+    throw c8Error('adopt-sop', 'SHIFT_INVALID', z.prettifyError(parsed.error), parsed.error);
+  }
+  await writeKey(deps, shiftKey(shiftId), parsed.data, 'adopt-sop');
+  const isActive = preset.activeShift.shiftId === shiftId;
+  const nextPreset: IndustryPreset = isActive ? { ...preset, activeShift: { ...preset.activeShift, sopVersionUsed: sop.latestApprovedVersion } } : preset;
+  if (isActive) {
+    await writeKey(deps, presetActiveKey(), nextPreset, 'adopt-sop');
+  }
+  logger.info('adopt-sop', 'latest SOP version adopted', { shiftId, sopId: sop.sopId, from: shift.sopVersionUsed, to: sop.latestApprovedVersion });
+  return dashboardStateFor(deps, nextPreset);
+}async function dashboardStateFor(deps: HandlerDeps, preset: IndustryPreset): Promise<DashboardState> {
   // `shift:<id>` is the single source of truth for the live checklist; preset.activeShift is only the seed snapshot.
   const liveShift = await readOptional(deps, shiftKey(preset.activeShift.shiftId), ShiftRecordSchema, 'load-shift');
   const lastReadiness = await readOptional(deps, readinessKey(preset.activeShift.shiftId), ReadinessReportSchema, 'load-readiness');

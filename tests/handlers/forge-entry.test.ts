@@ -49,6 +49,7 @@ const ASSET_ID = preset.activeShift.assetId;
 type ResolverFn = (request: { payload?: unknown }) => Promise<unknown>;
 
 const RESOLVER_NAMES = [
+  'acknowledgeLatestSop',
   'approveWaiver',
   'checkWorkflowGate',
   'getCurrentActor',
@@ -80,7 +81,7 @@ beforeEach(() => {
 });
 
 describe('resolver registration', () => {
-  it('registers all eleven dashboard resolver functions and no others', async () => {
+  it('registers all twelve dashboard resolver functions and no others', async () => {
     await seedActivePreset();
     const settled = await Promise.allSettled(RESOLVER_NAMES.map((name) => definition(name)({ payload: {} })));
     for (const outcome of settled) {
@@ -118,6 +119,15 @@ describe('resolver registration', () => {
     await expect(definition('checkWorkflowGate')({ payload: {} })).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
   });
 
+  it('wires acknowledgeLatestSop through the Forge handler: stored shift adopts the latest SOP version', async () => {
+    await seedActivePreset();
+    const before = (await definition('getDashboardState')({})) as { preset: { sop: { latestApprovedVersion: string }; activeShift: { sopVersionUsed: string } } };
+    expect(before.preset.activeShift.sopVersionUsed).not.toBe(before.preset.sop.latestApprovedVersion);
+    const after = (await definition('acknowledgeLatestSop')({ payload: { shiftId: SHIFT_ID } })) as typeof before;
+    expect(after.preset.activeShift.sopVersionUsed).toBe(before.preset.sop.latestApprovedVersion);
+    expect((store.get(`shift:${SHIFT_ID}`) as { sopVersionUsed: string }).sopVersionUsed).toBe(before.preset.sop.latestApprovedVersion);
+    await expect(definition('acknowledgeLatestSop')({ payload: {} })).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
+  });
   it('rejects an invalid payload with the C8 PAYLOAD_INVALID error', async () => {
     await expect(definition('runReadinessCheck')({ payload: { shiftId: '' } })).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
   });

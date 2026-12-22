@@ -5,7 +5,7 @@ import * as bridge from '../src/bridge';
 import { App } from '../src/App';
 import { resetMock } from '../src/mockBridge';
 import type { PresetId, ResolverName } from '../src/types';
-import { formatVersion, isDemoUrl } from '../src/util';
+import { formatVersion, friendlyError, isDemoUrl } from '../src/util';
 
 let errorSpy: ReturnType<typeof vi.spyOn>;
 let warnSpy: ReturnType<typeof vi.spyOn>;
@@ -338,7 +338,7 @@ describe('Workflow Gate & Time-Limited Waivers', () => {
     expect(within(strip).getByRole('list', { name: 'Blocking reasons' }).textContent).toContain('Required step C1 ');
     expect(screen.getByTestId('gate-applied')).toHaveTextContent('Applied waivers: none');
     expect(screen.getByText(/Demo Actor Mode — personas/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Line Operator \(op-1, roles: \[\]\)/, pressed: true })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Line Operator', pressed: true })).toBeInTheDocument();
 
     // Reason too short: blocked client-side, no resolver call.
     await user.type(screen.getByLabelText(/Reason/), 'short');
@@ -357,16 +357,19 @@ describe('Workflow Gate & Time-Limited Waivers', () => {
 
     // Self-approval as op-1 is rejected by C5 and the waiver stays PENDING.
     await user.click(screen.getByRole('button', { name: 'Approve Waiver ' + waiverId }));
-    expect(await screen.findByTestId('waiver-error')).toHaveTextContent('SELF_APPROVAL');
+    expect(await screen.findByTestId('waiver-error')).toHaveTextContent('Self-approval blocked: You cannot approve your own waiver request.');
+    expect(screen.getByTestId('waiver-error-code')).toHaveTextContent('SELF_APPROVAL');
+    expect(screen.getByTestId('waiver-error')).not.toHaveTextContent(/There was an error invoking the function/);
     expect(screen.getByTestId('waiver-status-' + waiverId)).toHaveTextContent('PENDING');
 
     // Operators without the role cannot approve either.
-    await user.click(screen.getByRole('button', { name: /Line Operator 2 \(op-2/ }));
+    await user.click(screen.getByRole('button', { name: 'Operator 2' }));
     await user.click(screen.getByRole('button', { name: 'Approve Waiver ' + waiverId }));
-    await waitFor(() => expect(screen.getByTestId('waiver-error')).toHaveTextContent('ROLE_REQUIRED'));
+    await waitFor(() => expect(screen.getByTestId('waiver-error')).toHaveTextContent('Safety Officer required: Switch to Safety Officer (or a Jira safety-officers member) to approve.'));
+    expect(screen.getByTestId('waiver-error-code')).toHaveTextContent('ROLE_REQUIRED');
 
     // Safety Officer approves for 15 minutes.
-    await user.click(screen.getByRole('button', { name: /Safety Officer \(safety-officer-1, roles: \["SAFETY_OFFICER"\]\)/ }));
+    await user.click(screen.getByRole('button', { name: 'Safety Officer Approver' }));
     await user.selectOptions(screen.getByLabelText('Duration for ' + waiverId), '15');
     const gateChecks = calls.filter((c) => c === 'checkWorkflowGate').length;
     await user.click(screen.getByRole('button', { name: 'Approve Waiver ' + waiverId }));
@@ -375,6 +378,7 @@ describe('Workflow Gate & Time-Limited Waivers', () => {
     await waitFor(() => expect(within(screen.getByTestId('gate-strip')).getByRole('list', { name: 'Blocking reasons' }).textContent).not.toContain('Required step C1 '));
     expect(calls.filter((c) => c === 'checkWorkflowGate').length).toBeGreaterThan(gateChecks);
     expect(screen.queryByTestId('waiver-error')).not.toBeInTheDocument();
+    expect(screen.getByTestId('gate-applied')).toHaveTextContent('Active waivers covering waived steps: ' + waiverId + ' (other blockers remain)');
     expect(within(list).getAllByRole('listitem')[0]).toHaveTextContent('approved by safety-officer-1');
 
     await user.click(screen.getByRole('button', { name: 'Re-check Gate' }));
@@ -410,7 +414,7 @@ describe('Workflow Gate & Time-Limited Waivers', () => {
     await screen.findByRole('list', { name: 'Waivers' });
     expect(sent[0]).toMatchObject({ actorMode: 'LIVE_JIRA', requestedBy: 'acc-live-9' });
     await user.click(screen.getByRole('button', { name: 'Demo Actor Mode' }));
-    expect(screen.getByRole('button', { name: /Line Operator \(op-1/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Line Operator' })).toBeInTheDocument();
   });
 
   it('shows an inline warning when getCurrentActor fails and Demo Actor Mode keeps working', async () => {
@@ -466,5 +470,106 @@ describe('Workflow Gate & Time-Limited Waivers', () => {
     await user.click(screen.getByRole('button', { name: 'Run Heartbeat Audit' }));
     await screen.findByText('Heartbeat audit complete');
     expect(screen.queryByRole('link', { name: 'Open Published Confluence Report' })).not.toBeInTheDocument();
+  });
+});
+describe('P7 judge polish', () => {
+  it('friendlyError strips the Forge RPC prefix, keeps the code, and leaves unknown messages readable', () => {
+    const raw = 'There was an error invoking the function - [C5:self-approval] SELF_APPROVAL: the approver must be a different person from the requester';
+    expect(friendlyError(raw)).toEqual({ text: 'Self-approval blocked: You cannot approve your own waiver request.', code: 'SELF_APPROVAL' });
+    expect(friendlyError('There was an error invoking the function - bridge down')).toEqual({ text: 'bridge down', code: null });
+    expect(friendlyError('[C5:unauthorized] ROLE_REQUIRED: x').text).toMatch(/^Safety Officer required: /);
+  });
+  it('shows clean Demo Actor labels with an Approver pill and no developer ids or role arrays', async () => {
+    render(<App />);
+    await ready();
+    const group = screen.getByRole('group', { name: 'Demo actor' });
+    expect(within(group).getAllByRole('button').map((b) => b.textContent)).toEqual(['Line Operator', 'Operator 2', 'Safety Officer Approver']);
+    expect(group.textContent).not.toMatch(/op-1|op-2|safety-officer-1|roles|SAFETY_OFFICER|\[/);
+    expect(within(group).getByText('Approver')).toHaveClass('role-pill');
+  });
+  it('strips the Forge RPC prefix from a rejected approval and keeps the code as a tag', async () => {
+    const user = userEvent.setup();
+    spyBridge({
+      approveWaiver: () => Promise.reject(new Error('There was an error invoking the function - [C5:unauthorized] ROLE_REQUIRED: approver must hold the SAFETY_OFFICER role')),
+    });
+    render(<App />);
+    await ready();
+    await user.type(screen.getByLabelText(/Reason/), 'Sensor offline for calibration');
+    await user.click(screen.getByRole('button', { name: 'Request Waiver' }));
+    const list = await screen.findByRole('list', { name: 'Waivers' });
+    const waiverId = within(list).getAllByRole('listitem')[0]!.querySelector('strong')!.textContent ?? '';
+    await user.click(screen.getByRole('button', { name: 'Approve Waiver ' + waiverId }));
+    const box = await screen.findByTestId('waiver-error');
+    expect(box).toHaveTextContent('Safety Officer required: Switch to Safety Officer (or a Jira safety-officers member) to approve.');
+    expect(box).not.toHaveTextContent('There was an error invoking the function');
+    expect(screen.getByTestId('waiver-error-code')).toHaveTextContent('ROLE_REQUIRED');
+  });
+  it('strips the RPC prefix from the global request-failed banner too', async () => {
+    spyBridge({ getDashboardState: () => Promise.reject(new Error('There was an error invoking the function - bridge down')) });
+    render(<App />);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('bridge down');
+    expect(alert).not.toHaveTextContent('There was an error invoking the function');
+  });
+  it('shows EXPIRED instead of APPROVED for a past-expiry waiver, and notes active waivers while the gate stays BLOCKED', async () => {
+    const real = bridge.invoke;
+    const waiver = (waiverId: string, expiresAtIso: string) => ({
+      waiverId, shiftId: 'CHEM-107', stepId: 'C1', reason: 'FIXTURE: sensor offline', requestedBy: 'op-1', status: 'APPROVED', approvedBy: 'safety-officer-1', expiresAtIso,
+    });
+    spyBridge({
+      getDashboardState: async () => ({
+        ...(await real('getDashboardState')),
+        waivers: [waiver('WVR-old', '2026-12-21T08:00:00Z'), waiver('WVR-live', '2026-12-21T10:00:00Z')],
+      }),
+    });
+    render(<App />);
+    await ready();
+    expect(screen.getByTestId('waiver-status-WVR-old')).toHaveTextContent('EXPIRED');
+    expect(screen.getByTestId('waiver-status-WVR-old')).toHaveClass('waiver-EXPIRED');
+    expect(screen.getByTestId('waiver-status-WVR-live')).toHaveTextContent('APPROVED');
+    await waitFor(() => expect(screen.getByTestId('gate-verdict')).toHaveTextContent('BLOCKED'));
+    expect(screen.getByTestId('gate-applied')).toHaveTextContent('Active waivers covering waived steps: WVR-live (other blockers remain)');
+    expect(screen.getByTestId('gate-applied')).not.toHaveTextContent('WVR-old');
+  });
+  it('Adopt Latest SOP records the adoption, turns the SOP check to PASS and refreshes readiness and the gate', async () => {
+    const user = userEvent.setup();
+    const calls = spyBridge();
+    render(<App />);
+    await ready();
+    expect(screen.getByTestId('layer-SOP')).not.toHaveClass('layer-PASS');
+    const gateBefore = calls.filter((c) => c === 'checkWorkflowGate').length;
+    const readinessBefore = calls.filter((c) => c === 'runReadinessCheck').length;
+    await user.click(screen.getByRole('button', { name: 'Adopt Latest SOP (v2.1)' }));
+    await waitFor(() => expect(screen.getByTestId('layer-SOP')).toHaveClass('layer-PASS'));
+    expect(calls).toContain('acknowledgeLatestSop');
+    expect(calls.filter((c) => c === 'runReadinessCheck').length).toBeGreaterThan(readinessBefore);
+    await waitFor(() => expect(calls.filter((c) => c === 'checkWorkflowGate').length).toBeGreaterThan(gateBefore));
+    expect(screen.queryByRole('button', { name: /Adopt Latest SOP/ })).not.toBeInTheDocument();
+    expect(screen.getByTestId('sop-badge')).toHaveClass('ok');
+    expect(screen.getByTestId('sop-badge').textContent).toMatch(/v2\.1/);
+    expect(document.body.textContent).not.toMatch(/vv\d/i);
+    // C4 is untouched: open steps still block the transition.
+    expect(screen.getByTestId('gate-verdict')).toHaveTextContent('BLOCKED');
+    expect(screen.getByTestId('readiness-badge')).not.toHaveTextContent('PASS');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+  it('shows readable step names next to the step id badges in the checklist and the waiver dropdown', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    const items = within(screen.getByRole('list', { name: 'Shift checklist' })).getAllByRole('listitem');
+    expect(items[0]).toHaveTextContent('C1');
+    expect(items[0]).toHaveTextContent('Confirm skid ID');
+    expect(screen.getByRole('option', { name: 'C2 \u00b7 Record jacket-water temperature' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Nuclear' }));
+    await waitFor(() => expect(screen.getByRole('option', { name: 'N1 \u00b7 Confirm bench ID & session' })).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: 'Explosives' }));
+    await waitFor(() => expect(screen.getByRole('option', { name: 'E3 \u00b7 Record ambient temperature' })).toBeInTheDocument());
+  });
+  it('names the deployed Rovo agent SafeRange Shift Reporter', async () => {
+    render(<App />);
+    await ready();
+    expect(screen.getByRole('heading', { name: 'Ask SafeRange (Rovo)' }).closest('section')).toHaveTextContent('SafeRange Shift Reporter');
+    expect(document.body.textContent).not.toContain('Safety Advisor');
   });
 });

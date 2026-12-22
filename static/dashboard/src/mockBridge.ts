@@ -8,6 +8,7 @@ import chemicalSeed from '../../../seed/chemical.json';
 import explosivesSeed from '../../../seed/explosives.json';
 import nuclearSeed from '../../../seed/nuclear.json';
 import {
+  acknowledgeLatestSop,
   approveWaiver,
   checkWorkflowGate,
   getDashboardState,
@@ -153,6 +154,8 @@ function handle(deps: HandlerDeps, name: ResolverName, payload: unknown): Promis
       return approveWaiver(deps, withActor(payload, { approverId: MOCK_JIRA_ACTOR.accountId, approverRoles: ['SAFETY_OFFICER'] }));
     case 'checkWorkflowGate':
       return checkWorkflowGate(deps, payload);
+    case 'acknowledgeLatestSop':
+      return acknowledgeLatestSop(deps, payload);
     case 'syncSopToConfluence':
       return syncSop(deps);
   }

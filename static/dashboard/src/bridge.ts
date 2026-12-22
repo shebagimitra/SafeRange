@@ -6,6 +6,10 @@ import type { ResolverMap, ResolverName } from './types';
 
 export const MOCK_MODE = import.meta.env.VITE_MOCK_MODE === 'true';
 
+/** Same fixed demo clock as mockBridge.ts (kept here so the real handlers are not pulled into this module). */
+const MOCK_NOW_MS = Date.parse('2026-12-21T09:00:00Z');
+/** Current time as the backend sees it: the fixed demo clock offline, the real clock in Forge. Used only to label waivers, never to decide safety. */
+export const uiNowMs = (): number => (MOCK_MODE ? MOCK_NOW_MS : Date.now());
 export async function invoke<N extends ResolverName>(
   name: N,
   payload?: ResolverMap[N]['req'],

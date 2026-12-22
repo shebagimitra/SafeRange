@@ -18,6 +18,7 @@ import { ShiftRecordSchema, type ShiftRecord } from '../../src/contracts/shift';
 import { WaiverRecordSchema, type WaiverRecord } from '../../src/contracts/waiver';
 import { getDriftHistory, runReadinessCheck as rovoRunReadinessCheck } from '../../src/handlers/rovo';
 import {
+  acknowledgeLatestSop,
   approveWaiver,
   checkWorkflowGate,
   getDashboardState,
@@ -259,6 +260,41 @@ describe('resolvers.logStepCheck', () => {
   });
 });
 
+describe('resolvers.acknowledgeLatestSop', () => {
+  it('records the latest approved SOP version on the stored shift and the active preset, and C2 then reports no gap', async () => {
+    const env = makeEnv();
+    expect(verifySopRevision(shift, preset.sop).revisionGapDetected).toBe(true);
+    const state = await acknowledgeLatestSop(env.deps, { shiftId: SHIFT_ID });
+    expect(state.preset.activeShift.sopVersionUsed).toBe(preset.sop.latestApprovedVersion);
+    const stored = ShiftRecordSchema.parse(env.store.get(shiftKey(SHIFT_ID)));
+    expect(stored).toEqual({ ...shift, sopVersionUsed: preset.sop.latestApprovedVersion });
+    expect((env.store.get(presetActiveKey()) as IndustryPreset).activeShift.sopVersionUsed).toBe(preset.sop.latestApprovedVersion);
+    const report = await runReadinessCheck(env.deps, { shiftId: SHIFT_ID, assetId: ASSET_ID });
+    expect(report.checks.find((check) => check.code === 'SOP')?.status).toBe('PASS');
+  });
+  it('does not touch steps or waivers; C4 stops blocking only because C2 now verifies the adopted version', async () => {
+    const env = makeEnv();
+    const gateBefore = await checkWorkflowGate(env.deps, { shiftId: SHIFT_ID });
+    await acknowledgeLatestSop(env.deps, { shiftId: SHIFT_ID });
+    const stored = ShiftRecordSchema.parse(env.store.get(shiftKey(SHIFT_ID)));
+    expect(stored.steps).toEqual(shift.steps);
+    expect(env.store.get(waiversKey(SHIFT_ID))).toEqual([waiver]);
+    // C4 itself is unchanged: it only stops blocking because C2 now verifies the adopted version; steps and waivers are as before.
+    expect(gateBefore.allowed).toBe(false);
+    expect(gateBefore.blockingReasons.join(' ')).toMatch(/SOP|revision|version/i);
+    const gateAfter = await checkWorkflowGate(env.deps, { shiftId: SHIFT_ID });
+    expect(gateAfter.allowed).toBe(true);
+  });
+  it('throws PAYLOAD_INVALID, PRESET_NOT_FOUND, SHIFT_NOT_FOUND and SOP_NOT_FOUND loudly', async () => {
+    await expectC8(acknowledgeLatestSop(makeEnv().deps, {}), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(acknowledgeLatestSop(makeEnv().deps, { shiftId: SHIFT_ID, extra: 1 }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(acknowledgeLatestSop(makeEnv({ seedStorage: false }).deps, { shiftId: SHIFT_ID }), 'load-preset', 'PRESET_NOT_FOUND');
+    await expectC8(acknowledgeLatestSop(makeEnv().deps, { shiftId: 'FIXTURE:missing' }), 'load-shift', 'SHIFT_NOT_FOUND');
+    const noSop = makeEnv({ clients: { getSopMetadata: vi.fn(() => Promise.resolve(null)) } });
+    await expectC8(acknowledgeLatestSop(noSop.deps, { shiftId: SHIFT_ID }), 'load-sop', 'SOP_NOT_FOUND');
+    expect(ShiftRecordSchema.parse(noSop.store.get(shiftKey(SHIFT_ID))).sopVersionUsed).toBe(shift.sopVersionUsed);
+  });
+});
 describe('resolvers.loadDemoPreset', () => {
   it('validates through C7, activates the preset, stores the shift, and returns DashboardState', async () => {
     const env = makeEnv({ seedStorage: false });

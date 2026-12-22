@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react';
-import { invoke } from '../bridge';
+import { invoke, uiNowMs } from '../bridge';
 import type { ActorMode, CurrentActor, ShiftRecord, ValidationDecision, WaiverRecord } from '../types';
-import { errorMessage } from '../util';
+import { errorMessage, friendlyError, isExpiredApproval, stepText } from '../util';
 
 export interface DemoActor {
   id: string;
   label: string;
   roles: string[];
+  /** Small role pill shown next to the label. */
+  badge?: string;
 }
 
 /** Actor sent with a waiver call. In LIVE_JIRA mode the backend ignores id and roles and resolves the Jira user itself. */
@@ -17,8 +19,8 @@ export interface WaiverActor extends DemoActor {
 /** Demo personas, used only in Demo Actor Mode. */
 export const DEMO_ACTORS: DemoActor[] = [
   { id: 'op-1', label: 'Line Operator', roles: [] },
-  { id: 'op-2', label: 'Line Operator 2', roles: [] },
-  { id: 'safety-officer-1', label: 'Safety Officer', roles: ['SAFETY_OFFICER'] },
+  { id: 'op-2', label: 'Operator 2', roles: [] },
+  { id: 'safety-officer-1', label: 'Safety Officer', roles: ['SAFETY_OFFICER'], badge: 'Approver' },
 ];
 
 export const DURATIONS = [15, 60, 120, 240];
@@ -50,6 +52,10 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
   const [live, setLive] = useState<CurrentActor | null>(null);
   const [liveError, setLiveError] = useState<string | null>(null);
   const [liveLoading, setLiveLoading] = useState(false);
+  const nowMs = uiNowMs();
+  const activeWaiverIds = waivers.filter((w) => w.status === 'APPROVED' && !isExpiredApproval(w, nowMs)).map((w) => w.waiverId);
+  const shownStatus = (w: WaiverRecord): string => (isExpiredApproval(w, nowMs) ? 'EXPIRED' : w.status);
+  const panelFriendly = panelError === null ? null : friendlyError(panelError);
   const demoActor = DEMO_ACTORS.find((a) => a.id === actorId) ?? DEMO_ACTORS[0]!;
   // Live roles are shown for information only; the backend recomputes them from Jira.
   const actor: WaiverActor | null =
@@ -121,7 +127,9 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
           </ul>
         )}
         <p className="gate-applied small" data-testid="gate-applied">
-          Applied waivers: {gate && gate.appliedWaiverIds.length > 0 ? gate.appliedWaiverIds.join(', ') : 'none'}
+          {gate && !gate.allowed && gate.appliedWaiverIds.length === 0 && activeWaiverIds.length > 0
+            ? `Active waivers covering waived steps: ${activeWaiverIds.join(', ')} (other blockers remain)`
+            : `Applied waivers: ${gate && gate.appliedWaiverIds.length > 0 ? gate.appliedWaiverIds.join(', ') : 'none'}`}
         </p>
       </div>
 
@@ -136,7 +144,8 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
             <div className="segmented segmented-light" role="group" aria-label="Demo actor">
               {DEMO_ACTORS.map((a) => (
                 <button key={a.id} aria-pressed={a.id === demoActor.id} onClick={() => setActorId(a.id)}>
-                  {a.label} ({a.id}, roles: [{a.roles.map((r) => `"${r}"`).join(', ')}])
+                  {a.label}
+                  {a.badge && <>{' '}<span className="role-pill">{a.badge}</span></>}
                 </button>
               ))}
             </div>
@@ -160,9 +169,10 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
           </div>
         )}
       </div>
-      {panelError && (
+      {panelFriendly && (
         <div role="alert" className="waiver-error" data-testid="waiver-error">
-          <strong>Waiver rejected:</strong> {panelError}
+          <strong>Waiver rejected:</strong> <span data-testid="waiver-error-text">{panelFriendly.text}</span>
+          {panelFriendly.code && <code className="err-code" data-testid="waiver-error-code">{panelFriendly.code}</code>}
           <button className="btn-link" onClick={() => setPanelError(null)}>Dismiss</button>
         </div>
       )}
@@ -177,7 +187,7 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
         <label>
           Step
           <select value={selectedStep} onChange={(e) => setStepId(e.target.value)}>
-            {shift.steps.map((s) => <option key={s.stepId} value={s.stepId}>{s.stepId}{s.completedAtIso === null ? '' : ' (signed off)'}</option>)}
+            {shift.steps.map((s) => <option key={s.stepId} value={s.stepId}>{stepText(s.stepId)}{s.completedAtIso === null ? '' : ' (signed off)'}</option>)}
           </select>
         </label>
         <label className="waiver-reason">
@@ -186,7 +196,7 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
         </label>
         <button type="submit" className="btn-primary" disabled={busy}>Request Waiver</button>
         {formError && <p className="form-error" role="alert">{formError}</p>}
-        <p className="muted small waiver-as">{actor ? `Requesting as ${actor.label} (${actor.id})` : ''}</p>
+        <p className="muted small waiver-as">{actor ? `Requesting as ${actor.label}` : ''}</p>
       </form>
 
       {waivers.length === 0 ? (
@@ -197,8 +207,8 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
             <li key={w.waiverId} className="waiver">
               <div className="waiver-top">
                 <strong>{w.waiverId}</strong>
-                <span className="muted">Step {w.stepId}</span>
-                <span className={`pill waiver-${w.status}`} data-testid={`waiver-status-${w.waiverId}`}>{w.status}</span>
+                <span className="muted">Step {stepText(w.stepId)}</span>
+                <span className={`pill waiver-${shownStatus(w)}`} data-testid={`waiver-status-${w.waiverId}`}>{shownStatus(w)}</span>
               </div>
               <div className="small muted">
                 Requested by {w.requestedBy}

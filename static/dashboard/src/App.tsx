@@ -11,7 +11,7 @@ import { Sandbox, sandboxCards, type ActivityEntry, type SandboxCard } from './c
 import { SwissCheese } from './components/SwissCheese';
 import { Waivers, type WaiverActor } from './components/Waivers';
 import type { DashboardState, PresetId, ReadinessReport, ValidationDecision } from './types';
-import { errorMessage, isPresetNotFound, timeStamp } from './util';
+import { errorMessage, formatVersion, friendlyError, isPresetNotFound, sameVersion, timeStamp } from './util';
 
 type TwgLink = ReadinessReport['twgLinks'][number];
 
@@ -204,6 +204,18 @@ export function App() {
       await refreshReadiness(shift.shiftId, shift.assetId);
       setToast({ kind: 'ok', title: 'SOP published to Confluence', text: `${published.title}. The Linked Evidence SOP link now opens the Confluence page.` });
     });
+  /** Explicit supervisor SOP adoption. C2 and C4 still decide; this only records the version now in use, then re-runs both. */
+  const adoptSop = () =>
+    run(async () => {
+      if (!shift) return;
+      const next = await invoke('acknowledgeLatestSop', { shiftId: shift.shiftId });
+      setState(next);
+      const adopted = next.preset.activeShift;
+      addLog(`Adopted latest SOP ${formatVersion(adopted.sopVersionUsed)} for ${adopted.shiftId}`);
+      const result = await refreshReadiness(adopted.shiftId, adopted.assetId);
+      setGateNonce((n) => n + 1);
+      setToast({ kind: 'ok', title: 'Latest SOP adopted', text: `Now on ${formatVersion(adopted.sopVersionUsed)}. Readiness check shows ${result.status.replace('_', ' ')}. The supervisor decides.` });
+    });
   const closeInspector = useCallback(() => setInspected(null), []);
   const links = report?.twgLinks ?? state?.preset.twgLinks ?? [];
 
@@ -213,7 +225,8 @@ export function App() {
       <main className="content">
         {error && (
           <div role="alert" className="banner">
-            <strong>Request failed:</strong> {error}
+            <strong>Request failed:</strong> {friendlyError(error).text}
+            {friendlyError(error).code && <code className="err-code" data-testid="error-code">{friendlyError(error).code}</code>}
             <button className="btn-link" onClick={() => setError(null)}>Dismiss</button>
           </div>
         )}
@@ -243,6 +256,16 @@ export function App() {
         {!loading && needsOnboarding && !state && <Launchpad busy={busy} onPick={(id) => void loadPreset(id)} />}
         {state && shift && (
           <>
+            {!sameVersion(shift.sopVersionUsed, state.preset.sop.latestApprovedVersion) && (
+              <div className="adopt-sop" data-testid="adopt-sop">
+                <span>
+                  This shift runs SOP {formatVersion(shift.sopVersionUsed)}; the latest approved version is {formatVersion(state.preset.sop.latestApprovedVersion)}.
+                </span>
+                <button className="btn-primary" disabled={busy} onClick={() => void adoptSop()}>
+                  Adopt Latest SOP ({formatVersion(state.preset.sop.latestApprovedVersion)})
+                </button>
+              </div>
+            )}
             <div className="grid-main">
               <SwissCheese report={report} />
               <TwgLinkList links={links} onInspect={setInspected} busy={busy} onPublishSop={() => void publishSop()} />
@@ -259,7 +282,7 @@ export function App() {
                 batchName={shift.batchName}
                 shiftId={shift.shiftId}
                 onCopied={(ok) =>
-                  setToast(ok ? { kind: 'ok', title: 'Prompt copied', text: 'Paste it into the SafeRange Safety Advisor.' } : { kind: 'info', title: 'Copy blocked', text: 'The prompt is selected. Press Ctrl+C to copy it.' })
+                  setToast(ok ? { kind: 'ok', title: 'Prompt copied', text: 'Paste it into the SafeRange Shift Reporter.' } : { kind: 'info', title: 'Copy blocked', text: 'The prompt is selected. Press Ctrl+C to copy it.' })
                 }
               />
             </div>
