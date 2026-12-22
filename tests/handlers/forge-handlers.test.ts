@@ -657,7 +657,7 @@ describe('resolvers.injectSimulatedEvent SENSOR_SPIKE isolation', () => {
     const env = makeEnv();
     const state = await injectSimulatedEvent(env.deps, spike('step-2'));
     const step = state.preset.activeShift.steps.find((s) => s.stepId === 'step-2');
-    expect(step?.sensorValue).toBe(96.5);
+    expect(step?.sensorValue).toBe(125); // fixture safe limit 100 -> 125% spike
     expect(step?.completedAtIso).toBe(step?.scheduledAtIso);
     expect(step?.operatorId).toBe('sandbox-operator');
     expect(ShiftRecordSchema.parse(env.store.get(shiftKey(SHIFT_ID)))).toEqual(state.preset.activeShift);
@@ -669,7 +669,7 @@ describe('resolvers.injectSimulatedEvent SENSOR_SPIKE isolation', () => {
     const step = state.preset.activeShift.steps.find((s) => s.stepId === 'step-1');
     expect(step?.completedAtIso).toBe(before?.completedAtIso);
     expect(step?.operatorId).toBe(before?.operatorId);
-    expect(step?.sensorValue).toBe(96.5);
+    expect(step?.sensorValue).toBe(125); // fixture safe limit 100 -> 125% spike
   });
 });
 
@@ -935,6 +935,20 @@ describe('Custom plant onboarding (saveCustomScenario / loadCustomScenario)', ()
     const saved = await saveCustomScenario(env.deps, { ...INPUT, assetId: '  AMM-COMP-02  ' });
     expect(saved.preset.activeShift.assetId).toBe('AMM-COMP-02');
     await expectC8(saveCustomScenario(env.deps, { ...INPUT, assetId: 'CHEM-SKID-01' }), 'save-custom', 'CUSTOM_ID_RESERVED');
+  });
+
+  it('SENSOR_SPIKE on a custom plant with limit 180 injects 225 (HOLD, DRIFT FAIL); re-verifying S1 with 130 restores PASS', async () => {
+    const env = customEnv();
+    const saved = await saveCustomScenario(env.deps, { ...INPUT, assetId: 'AMMONIA-01', sensorUpperLimit: 180 });
+    const { shiftId, assetId } = saved.preset.activeShift;
+    await injectSimulatedEvent(env.deps, { event: { type: 'SENSOR_SPIKE', shiftId, assetId, payload: { stepId: 'S1', sensorValue: 96.5 } } });
+    const shiftNow = env.store.get(shiftKey(shiftId)) as ShiftRecord;
+    expect(shiftNow.steps.find((s) => s.stepId === 'S1')?.sensorValue).toBe(225);
+    const held = await runReadinessCheck(env.deps, { shiftId, assetId });
+    expect(held.status).toBe('HOLD');
+    expect(held.checks.find((c) => c.code === 'DRIFT')).toMatchObject({ status: 'FAIL' });
+    await logStepCheck(env.deps, { shiftId, stepId: 'S1', operatorId: 'op-9', sensorValue: 130 });
+    expect((await runReadinessCheck(env.deps, { shiftId, assetId })).status).toBe('PASS');
   });
 
   it('saves and activates a clean plant: PASS readiness, anchored dates, custom meta, demo SOP link, and a working Workflow Gate', async () => {

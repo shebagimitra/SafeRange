@@ -208,9 +208,9 @@ describe('dashboard (mock mode)', () => {
     const user = userEvent.setup();
     render(<App />);
     await ready();
-    for (const title of ['Late Sign-Off +45m', 'Sensor Spike 96.5', 'SOP Revision Bump', 'Missed Safety Check']) {
-      await user.click(screen.getByRole('button', { name: new RegExp(title.replace(/[.+]/g, '\\$&')) }));
-      await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(new RegExp(`${title.replace(/[.+]/g, '\\$&')} injected`)));
+    for (const title of ['Late Sign-Off +45m', 'Sensor Spike (96.5)', 'SOP Revision Bump', 'Missed Safety Check']) {
+      await user.click(screen.getByRole('button', { name: new RegExp(title.replace(/[.+()]/g, '\\$&')) }));
+      await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(new RegExp(`${title.replace(/[.+()]/g, '\\$&')} injected`)));
       await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(/Readiness check now shows/));
     }
     expect(within(screen.getByRole('list', { name: 'Activity log' })).getAllByRole('listitem')).toHaveLength(4);
@@ -600,11 +600,11 @@ describe('P7 judge polish', () => {
     expect(screen.queryByTestId('adopt-sop')).not.toBeInTheDocument();
   });
 
-  it('Sensor Spike 96.5 adds a red Today (Live) over-limit bar to Peak Sensor vs. Safe Limit and explains what changed', async () => {
+  it('Sensor Spike (96.5) adds a red Today (Live) over-limit bar to Peak Sensor vs. Safe Limit and explains what changed', async () => {
     const user = userEvent.setup();
     render(<App />);
     await ready();
-    await user.click(screen.getByRole('button', { name: /Sensor Spike 96\.5/ }));
+    await user.click(screen.getByRole('button', { name: /Sensor Spike \(96\.5\)/ }));
     const live = await screen.findByTestId('live-sensor');
     expect(live).toHaveTextContent('Today (Live)');
     expect(live).toHaveTextContent('OVER LIMIT');
@@ -613,14 +613,14 @@ describe('P7 judge polish', () => {
     // The spike alone must not fabricate a late sign-off.
     expect(screen.getByTestId('live-lateness')).toHaveTextContent('0');
   });
-  it('Clean baseline -> Sensor Spike 96.5 -> HOLD with a breach hint -> Re-verify C1 with 22.5 returns the Readiness Check to PASS', async () => {
+  it('Clean baseline -> Sensor Spike (96.5) -> HOLD with a breach hint -> Re-verify C1 with 22.5 returns the Readiness Check to PASS', async () => {
     const user = userEvent.setup();
     const calls = spyBridge();
     render(<App />);
     await ready();
     await user.click(screen.getByRole('button', { name: 'Load All-Green Baseline' }));
     await waitFor(() => expect(screen.getByTestId('readiness-badge')).toHaveTextContent('PASS'));
-    await user.click(screen.getByRole('button', { name: /Sensor Spike 96\.5/ }));
+    await user.click(screen.getByRole('button', { name: /Sensor Spike \(96\.5\)/ }));
     await waitFor(() => expect(screen.getByTestId('readiness-badge')).toHaveTextContent('HOLD'));
     expect(screen.getByTestId('layer-DRIFT')).toHaveClass('layer-FAIL');
     expect(screen.getByText('Re-verify the over-limit step in the Shift Checklist below to clear this breach.')).toBeInTheDocument();
@@ -801,6 +801,33 @@ describe('P8A custom data onboarding', () => {
     await waitFor(() => expect(screen.getByTestId('gate-verdict')).toHaveTextContent('BLOCKED'));
     expect(errorSpy).not.toHaveBeenCalled();
     expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('shows "Shift Transition Gate" without developer jargon and the Four-Eyes hint only for the Safety Officer', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    expect(screen.getByText('Shift Transition Gate')).toBeInTheDocument();
+    expect(screen.queryByText(/\(C4\)/)).not.toBeInTheDocument();
+    expect(screen.getByText(/Unlocks once every required checklist step is signed off or covered by an active waiver/)).toBeInTheDocument();
+    expect(screen.queryByTestId('four-eyes-hint')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Safety Officer Approver' }));
+    expect(screen.getByTestId('four-eyes-hint')).toHaveTextContent('Four-eyes rule: a Safety Officer cannot approve their own waiver. Switch to Line Operator to simulate an operator request.');
+  });
+
+  it('the Sensor Spike card shows the dynamic value for a high-limit custom plant (limit 250 -> 312.5)', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    const dialog = await openModal(user);
+    await user.click(within(dialog).getByRole('button', { name: 'Fill Example (Cold Storage Ammonia Plant)' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Save and Load My Plant' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    const card = await screen.findByRole('button', { name: /Sensor Spike \(312\.5\)/ });
+    expect(screen.queryByRole('button', { name: /Sensor Spike \(96\.5\)/ })).not.toBeInTheDocument();
+    await user.click(card);
+    await waitFor(() => expect(screen.getByTestId('readiness-badge')).toHaveTextContent('HOLD'));
+    expect(screen.getByTestId('layer-DRIFT')).toHaveClass('layer-FAIL');
   });
 
   it('header shows only + Add Your Data before a custom plant is saved, then Custom plus Edit Custom (prefilled)', async () => {

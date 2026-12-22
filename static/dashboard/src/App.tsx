@@ -115,6 +115,25 @@ export function App() {
     };
   }, [gateKey]);
 
+  // Returning from the Rovo sidebar: silently pick up a newly staged draft (errors are ignored; the manual button still reports them).
+  const hasState = state !== null;
+  useEffect(() => {
+    if (!hasState) return;
+    const onFocus = () => {
+      void invoke('getStagedDraft')
+        .then((found) =>
+          setState((cur) => {
+            if (!cur) return cur;
+            const { stagedDraft: _previous, ...rest } = cur;
+            return found === null ? rest : { ...rest, stagedDraft: found };
+          }),
+        )
+        .catch(() => undefined);
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [hasState]);
+
   /** Waiver calls report their own errors to the waiver panel so the form keeps its state. Returns the error text, or null. */
   const waiverAction = async (action: () => Promise<void>): Promise<string | null> => {
     setBusy(true);

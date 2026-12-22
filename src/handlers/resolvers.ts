@@ -212,6 +212,12 @@ function latestSensorLimit(heartbeats: readonly HeartbeatRecord[], assetId: stri
   const sorted = heartbeats.filter((r) => r.assetId === assetId && r.sensorUpperLimit !== null).sort((a, b) => (a.dateIso < b.dateIso ? -1 : a.dateIso > b.dateIso ? 1 : 0));
   return sorted[sorted.length - 1]?.sensorUpperLimit ?? null;
 }
+/** Fallback safe limit when an asset has no recorded limit. */
+const DEFAULT_SPIKE_LIMIT = 28;
+/** Judge Sandbox spike: 125% of the safe limit (min 96.5), rounded to 0.1. Mirrored in the dashboard Sandbox card label. */
+function sensorSpikeValue(limit: number): number {
+  return Math.max(96.5, Math.round(limit * 1.25 * 10) / 10);
+}
 /** Live steps whose sensor reading is above the safe limit. */
 function liveSensorBreaches(shift: ShiftRecord, limit: number | null): string[] {
   if (limit === null) return [];
@@ -328,11 +334,20 @@ export async function loadDemoPreset(deps: HandlerDeps, payload?: unknown): Prom
  *             storage errors from src/handlers/internal.ts; C7 SafeRangeErrors propagate unchanged.
  */
 export async function injectSimulatedEvent(deps: HandlerDeps, payload?: unknown): Promise<DashboardState> {
-  const { event } = parsePayload(InjectEventPayloadSchema, payload);
+  const { event: requested } = parsePayload(InjectEventPayloadSchema, payload);
   const stored = await loadActivePreset(deps);
   // shift:<id> holds the live checklist (e.g. steps signed via logStepCheck); preset:active only holds the seed snapshot.
   const liveShift = await readOptional(deps, shiftKey(stored.activeShift.shiftId), ShiftRecordSchema, 'load-shift');
   const preset = liveShift === undefined ? stored : { ...stored, activeShift: liveShift };
+  // Sensor Spike scales with the asset's safe limit so it exceeds 100% on any plant (96.5 stays for limits <= 77.2).
+  let event = requested;
+  if (requested.type === 'SENSOR_SPIKE') {
+    const assetId = requested.assetId;
+    const kvsLimit = latestSensorLimit(await loadHeartbeats(deps, assetId), assetId);
+    const limit = kvsLimit ?? latestSensorLimit(preset.heartbeats, assetId) ?? DEFAULT_SPIKE_LIMIT;
+    // A caller-supplied reading that already exceeds the limit is kept; anything lower is raised to the dynamic spike.
+    if (!(requested.payload.sensorValue > limit)) event = { ...requested, payload: { ...requested.payload, sensorValue: sensorSpikeValue(limit) } };
+  }
   const applied = applySimulatedEvent(preset, event);
   const next = event.type === 'SENSOR_SPIKE' ? signSpikedStepOnTime(applied, event.payload.stepId) : applied;
   await writeKey(deps, presetActiveKey(), next, 'apply-event');

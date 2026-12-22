@@ -7,12 +7,19 @@ export interface SandboxCard {
   event: SimulatedEvent;
 }
 
+/** Spike reading: 125% of the safe limit (min 96.5). Mirrors the handler so the card label matches what is injected. */
+export function sensorSpikeValue(limit: number | null): number {
+  return Math.max(96.5, Math.round((limit ?? 28) * 1.25 * 10) / 10);
+}
+
 /** Judge Sandbox events built from the active shift; payload values are demo defaults. */
 export function sandboxCards(state: DashboardState): SandboxCard[] {
   const { activeShift, sop } = state.preset;
   const base = { shiftId: activeShift.shiftId, assetId: activeShift.assetId };
   const open = activeShift.steps.find((s) => s.completedAtIso === null) ?? activeShift.steps[0];
   const stepId = open?.stepId ?? 'step-1';
+  const limit = [...state.preset.heartbeats].reverse().find((hb) => hb.assetId === activeShift.assetId && hb.sensorUpperLimit !== null)?.sensorUpperLimit ?? null;
+  const spikeValue = sensorSpikeValue(limit);
   return [
     {
       title: 'Late Sign-Off +45m',
@@ -20,9 +27,9 @@ export function sandboxCards(state: DashboardState): SandboxCard[] {
       event: { ...base, type: 'LATE_SIGN_OFF', payload: { stepId, lateMinutes: 45 } },
     },
     {
-      title: 'Sensor Spike 96.5',
-      subtitle: 'A sensor jumps to 96.5, close to its safe limit.',
-      event: { ...base, type: 'SENSOR_SPIKE', payload: { stepId, sensorValue: 96.5 } },
+      title: `Sensor Spike (${spikeValue})`,
+      subtitle: `A sensor jumps to ${spikeValue}, above its safe limit.`,
+      event: { ...base, type: 'SENSOR_SPIKE', payload: { stepId, sensorValue: spikeValue } },
     },
     {
       title: 'SOP Revision Bump',

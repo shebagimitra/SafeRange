@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { uiNowMs } from '../bridge';
 import type { ShiftRecord, ValidationDecision, WaiverRecord } from '../types';
 import { friendlyError, isExpiredApproval, stepText } from '../util';
-import type { ActiveActor } from './ActiveRoleBar';
+import { isSafetyOfficer, type ActiveActor } from './ActiveRoleBar';
 
 export const DURATIONS = [15, 60, 120, 240];
 export const MIN_REASON = 10;
@@ -66,9 +66,10 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
       <div className={`gate ${gate === null ? 'gate-none' : gate.allowed ? 'gate-allowed' : 'gate-blocked'}`} data-testid="gate-strip" aria-live="polite">
         <div className="gate-top">
           <span className="gate-verdict" data-testid="gate-verdict">{gate === null ? 'CHECKING' : gate.allowed ? 'ALLOWED' : 'BLOCKED'}</span>
-          <span className="gate-title">Shift transition gate (C4)</span>
+          <span className="gate-title">Shift Transition Gate</span>
           <button className="btn-secondary gate-btn" onClick={onRecheck} disabled={busy}>Re-check Gate</button>
         </div>
+        <p className="muted small">Unlocks once every required checklist step is signed off or covered by an active waiver, and the latest SOP is adopted.</p>
         {gateError && <p className="form-error">{gateError}</p>}
         {gate && gate.blockingReasons.length > 0 && (
           <ul className="gate-reasons" aria-label="Blocking reasons">
@@ -110,6 +111,9 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
         <button type="submit" className="btn-primary" disabled={busy}>Request Waiver</button>
         {formError && <p className="form-error" role="alert">{formError}</p>}
         <p className="muted small waiver-as">{actor ? `Requesting as ${actor.label}` : ''}</p>
+        {isSafetyOfficer(actor) && (
+          <p className="muted small" data-testid="four-eyes-hint">Four-eyes rule: a Safety Officer cannot approve their own waiver. Switch to Line Operator to simulate an operator request.</p>
+        )}
       </form>
 
       {waivers.length === 0 ? (
