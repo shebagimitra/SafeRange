@@ -16,9 +16,9 @@ export function sensorSpikeValue(limit: number | null): number {
 export function sandboxCards(state: DashboardState): SandboxCard[] {
   const { activeShift, sop } = state.preset;
   const base = { shiftId: activeShift.shiftId, assetId: activeShift.assetId };
-  const open = activeShift.steps.find((s) => s.completedAtIso === null) ?? activeShift.steps[0];
+  const open = (activeShift.steps ?? []).find((s) => s.completedAtIso === null) ?? activeShift.steps?.[0];
   const stepId = open?.stepId ?? 'step-1';
-  const limit = [...state.preset.heartbeats].reverse().find((hb) => hb.assetId === activeShift.assetId && hb.sensorUpperLimit !== null)?.sensorUpperLimit ?? null;
+  const limit = [...(state.preset.heartbeats ?? [])].reverse().find((hb) => hb.assetId === activeShift.assetId && typeof hb.sensorUpperLimit === 'number')?.sensorUpperLimit ?? null;
   const spikeValue = sensorSpikeValue(limit);
   return [
     {

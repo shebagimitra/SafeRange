@@ -1,3 +1,4 @@
+import type { StagedDraft } from './types';
 /** Small pure helpers shared by the dashboard components. */
 
 export const DEMO_HOST = 'saferange-demo.atlassian.net';
@@ -93,3 +94,12 @@ export function friendlyError(raw: string): FriendlyError {
 /** True for an APPROVED waiver whose expiry time has passed (same rule C4 enforces). */
 export const isExpiredApproval = (w: { status: string; expiresAtIso: string | null }, nowMs: number): boolean =>
   w.status === 'APPROVED' && w.expiresAtIso !== null && Date.parse(w.expiresAtIso) <= nowMs;
+
+/** Runtime guard for a bridge response: a usable staged draft, or null for null/undefined/malformed values. */
+export function validStagedDraft(value: unknown): StagedDraft | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const draft = (value as { draft?: unknown }).draft;
+  if (typeof draft !== 'object' || draft === null) return null;
+  if (!Array.isArray((draft as { steps?: unknown }).steps)) return null;
+  return value as StagedDraft;
+}

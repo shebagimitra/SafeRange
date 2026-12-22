@@ -14,7 +14,7 @@ import { SwissCheese } from './components/SwissCheese';
 import { CustomSetupModal } from './components/CustomSetupModal';
 import { Waivers } from './components/Waivers';
 import type { CustomScenarioInput, DashboardState, PresetId, ReadinessReport, ValidationDecision } from './types';
-import { errorMessage, formatVersion, friendlyError, isPresetNotFound, sameVersion, timeStamp } from './util';
+import { errorMessage, formatVersion, validStagedDraft, friendlyError, isPresetNotFound, sameVersion, timeStamp } from './util';
 
 type TwgLink = ReadinessReport['twgLinks'][number];
 
@@ -115,25 +115,6 @@ export function App() {
     };
   }, [gateKey]);
 
-  // Returning from the Rovo sidebar: silently pick up a newly staged draft (errors are ignored; the manual button still reports them).
-  const hasState = state !== null;
-  useEffect(() => {
-    if (!hasState) return;
-    const onFocus = () => {
-      void invoke('getStagedDraft')
-        .then((found) =>
-          setState((cur) => {
-            if (!cur) return cur;
-            const { stagedDraft: _previous, ...rest } = cur;
-            return found === null ? rest : { ...rest, stagedDraft: found };
-          }),
-        )
-        .catch(() => undefined);
-    };
-    window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, [hasState]);
-
   /** Waiver calls report their own errors to the waiver panel so the form keeps its state. Returns the error text, or null. */
   const waiverAction = async (action: () => Promise<void>): Promise<string | null> => {
     setBusy(true);
@@ -159,7 +140,7 @@ export function App() {
   const approveWaiver = (waiverId: string, durationMinutes: number, actor: ActiveActor) =>
     waiverAction(async () => {
       if (!shift) return;
-      const updated = await invoke('approveWaiver', { shiftId: shift.shiftId, waiverId, approverId: actor.id, approverRoles: actor.mode === 'LIVE_JIRA' ? [] : actor.roles, durationMinutes, actorMode: actor.mode });
+      const updated = await invoke('approveWaiver', { shiftId: shift.shiftId, waiverId, approverId: actor.id, approverRoles: actor.mode === 'LIVE_JIRA' ? [] : (actor.roles ?? []), durationMinutes, actorMode: actor.mode });
       setState((cur) => (cur ? { ...cur, waivers: cur.waivers.map((w) => (w.waiverId === updated.waiverId ? updated : w)) } : cur));
       addLog(`Waiver ${waiverId} approved by ${actor.id} for ${durationMinutes} min`);
       setToast({ kind: 'ok', title: 'Waiver approved', text: `${waiverId} approved by ${actor.id} for ${durationMinutes} min.` });
@@ -221,7 +202,7 @@ export function App() {
   /** Looks for a draft Rovo staged and shows the review card right away. Resolves to true when one exists. */
   const refreshDraft = async (): Promise<boolean> => {
     try {
-      const found = await invoke('getStagedDraft');
+      const found = validStagedDraft(await invoke('getStagedDraft'));
       setState((cur) => {
         if (!cur) return cur;
         const { stagedDraft: _previous, ...rest } = cur;
@@ -236,8 +217,9 @@ export function App() {
   const checkDraftNote = async (): Promise<string> => ((await refreshDraft()) ? 'Rovo draft found: review it in the card at the top of the page.' : 'No Rovo draft found yet. Finish the chat with Rovo, then check again.');
   const approveDraft = () =>
     run(async () => {
-      if (!state?.stagedDraft) return;
-      const error = await saveCustom(state.stagedDraft.draft);
+      const staged = validStagedDraft(state?.stagedDraft);
+      if (staged === null) return;
+      const error = await saveCustom(staged.draft);
       if (error !== null) setError(error);
     });
   const dismissDraft = () =>
@@ -316,7 +298,7 @@ export function App() {
     try {
       const actor = role.actor;
       if (actor === null) return 'No reviewer selected. Pick an identity in the Active Role bar.';
-      const next = await invoke('acknowledgeDriftHold', { shiftId: shift.shiftId, reviewerId: actor.id, reviewerRoles: actor.mode === 'LIVE_JIRA' ? [] : actor.roles, reason, actorMode: actor.mode });
+      const next = await invoke('acknowledgeDriftHold', { shiftId: shift.shiftId, reviewerId: actor.id, reviewerRoles: actor.mode === 'LIVE_JIRA' ? [] : (actor.roles ?? []), reason, actorMode: actor.mode });
       setReport(next);
       addLog(`Drift hold reviewed and cleared by ${actor.id}: ${reason}`);
       setToast({ kind: 'ok', title: 'Drift review recorded', text: `Readiness check shows ${next.status.replace('_', ' ')}. The supervisor decides.` });
@@ -349,10 +331,11 @@ export function App() {
       setToast({ kind: 'ok', title: 'Latest SOP adopted', text: `Now on ${formatVersion(adopted.sopVersionUsed)}. Readiness check shows ${result.status.replace('_', ' ')}. The supervisor decides.` });
     });
   const sensorLimit =
-    [...(state?.preset.heartbeats ?? [])]
+    [...(state?.preset?.heartbeats ?? [])]
       .filter((h) => h.assetId === shift?.assetId && h.sensorUpperLimit !== null)
       .sort((a, b) => (a.dateIso < b.dateIso ? -1 : a.dateIso > b.dateIso ? 1 : 0))
       .pop()?.sensorUpperLimit ?? null;
+  const stagedDraft = validStagedDraft(state?.stagedDraft);
   const closeInspector = useCallback(() => setInspected(null), []);
   const links = report?.twgLinks ?? state?.preset.twgLinks ?? [];
 
@@ -361,8 +344,8 @@ export function App() {
       <Header state={state} busy={busy} mock={MOCK_MODE} onPreset={(id) => void loadPreset(id)} onCustom={openCustom} onAddData={() => openModal(state?.hasCustomScenario === true ? (state.customInput ?? null) : null)} onReadiness={() => void runReadiness()} onAudit={() => void runAudit()} />
       {state && <ActiveRoleBar role={role} />}
       <main className="content">
-        {state?.stagedDraft && (
-          <StagedDraftBanner staged={state.stagedDraft} busy={busy} onApprove={() => void approveDraft()} onEdit={() => openModal(state.stagedDraft?.draft ?? null)} onDismiss={() => void dismissDraft()} />
+        {stagedDraft && (
+          <StagedDraftBanner staged={stagedDraft} busy={busy} onApprove={() => void approveDraft()} onEdit={() => openModal(stagedDraft.draft)} onDismiss={() => void dismissDraft()} />
         )}
         {error && (
           <div role="alert" className="banner">

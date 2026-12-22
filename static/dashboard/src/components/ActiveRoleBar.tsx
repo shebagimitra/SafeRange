@@ -24,7 +24,7 @@ export const DEMO_ACTORS: DemoActor[] = [
 ];
 const SAFETY_OFFICER_DEMO = DEMO_ACTORS.find((a) => a.roles.includes('SAFETY_OFFICER')) ?? DEMO_ACTORS[0]!;
 
-export const isSafetyOfficer = (actor: ActiveActor | null): boolean => actor?.roles.includes('SAFETY_OFFICER') === true;
+export const isSafetyOfficer = (actor: ActiveActor | null): boolean => actor?.roles?.includes('SAFETY_OFFICER') === true;
 
 export interface ActiveRole {
   mode: ActorMode;

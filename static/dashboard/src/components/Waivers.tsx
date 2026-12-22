@@ -71,7 +71,7 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
         </div>
         <p className="muted small">Unlocks once every required checklist step is signed off or covered by an active waiver, and the latest SOP is adopted.</p>
         {gateError && <p className="form-error">{gateError}</p>}
-        {gate && gate.blockingReasons.length > 0 && (
+        {gate && Array.isArray(gate.blockingReasons) && gate.blockingReasons.length > 0 && (
           <ul className="gate-reasons" aria-label="Blocking reasons">
             {gate.blockingReasons.map((r) => <li key={r}>{r}</li>)}
           </ul>

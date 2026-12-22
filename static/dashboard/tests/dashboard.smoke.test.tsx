@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as bridge from '../src/bridge';
 import { App } from '../src/App';
+import { ErrorBoundary } from '../src/components/ErrorBoundary';
 import { mockStageDraft, resetMock } from '../src/mockBridge';
 import type { PresetId, ResolverName } from '../src/types';
 import { formatVersion, friendlyError, isDemoUrl } from '../src/util';
@@ -970,7 +971,75 @@ describe('P8B Rovo staged draft', () => {
     expect(screen.getByTestId('staged-draft')).toBeInTheDocument();
   });
 });
-// Resets the module registry, so it runs last: the mock bridge state of earlier tests is no longer needed.
+describe('P8.2 crash regression', () => {
+  const MALFORMED: unknown[] = [undefined, {}, { draft: null }, { draft: {} }, { draft: { steps: 'x' } }, 'junk', 42];
+
+  it.each(MALFORMED.map((v, i) => [i, v] as const))('malformed getStagedDraft response #%i never crashes or shows the banner', async (_i, bad) => {
+    const user = userEvent.setup();
+    spyBridge({ getStagedDraft: () => Promise.resolve(bad) });
+    render(<App />);
+    await ready();
+    fireEvent.focus(window);
+    fireEvent(window, new Event('focus'));
+    await user.click(screen.getByRole('button', { name: 'Chemical' }));
+    await ready();
+    expect(screen.queryByTestId('staged-draft')).not.toBeInTheDocument();
+    expect(screen.getByRole('list', { name: 'Shift checklist' })).toBeInTheDocument();
+  });
+
+  it('window focus never calls getStagedDraft', async () => {
+    const calls = spyBridge();
+    render(<App />);
+    await ready();
+    fireEvent(window, new Event('focus'));
+    fireEvent(window, new Event('focus'));
+    expect(calls).not.toContain('getStagedDraft');
+  });
+
+  it('a malformed stagedDraft already inside the dashboard state does not crash rendering', async () => {
+    const real = bridge.invoke;
+    vi.spyOn(bridge, 'invoke').mockImplementation(((name: ResolverName, payload?: unknown) =>
+      name === 'getDashboardState'
+        ? real(name, payload as never).then((s) => ({ ...s, stagedDraft: { draft: null } }))
+        : real(name, payload as never)) as typeof bridge.invoke);
+    render(<App />);
+    await ready();
+    expect(screen.queryByTestId('staged-draft')).not.toBeInTheDocument();
+  });
+
+  it('rapid clicks on Chemical and Custom plants never unmount the app', async () => {
+    const user = userEvent.setup();
+    spyBridge();
+    render(<App />);
+    await ready();
+    for (let i = 0; i < 4; i += 1) {
+      await user.click(screen.getByRole('button', { name: 'Chemical' }));
+      const custom = screen.queryByRole('button', { name: 'Custom' });
+      if (custom) await user.click(custom);
+      await user.click(screen.getByRole('button', { name: 'Run Readiness Check' }));
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Chemical' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Chemical' }));
+    await screen.findByRole('list', { name: 'Shift checklist' });
+    expect(screen.queryByTestId('error-boundary')).not.toBeInTheDocument();
+  });
+
+  it('ErrorBoundary shows the error message and a Reload button instead of a blank screen', () => {
+    const Boom = (): never => {
+      throw new Error('kaboom: draft.steps is undefined');
+    };
+    render(<ErrorBoundary><Boom /></ErrorBoundary>);
+    expect(screen.getByTestId('error-boundary')).toBeInTheDocument();
+    expect(screen.getByTestId('error-boundary-message')).toHaveTextContent('kaboom: draft.steps is undefined');
+    expect(screen.getByRole('button', { name: 'Reload Control Room' })).toBeInTheDocument();
+  });
+
+  it('ErrorBoundary renders children when nothing throws', () => {
+    render(<ErrorBoundary><p>fine</p></ErrorBoundary>);
+    expect(screen.getByText('fine')).toBeInTheDocument();
+    expect(screen.queryByTestId('error-boundary')).not.toBeInTheDocument();
+  });
+});// Resets the module registry, so it runs last: the mock bridge state of earlier tests is no longer needed.
 describe('openRovoAgent (live bridge)', () => {
   it('openRovoAgent opens the SafeRange agent with no prompt field', async () => {
     const open = vi.fn().mockResolvedValue(undefined);
