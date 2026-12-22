@@ -71,6 +71,7 @@ export interface ResolverMap {
   getCurrentActor: { req: undefined; res: CurrentActor };
   runReadinessCheck: { req: { shiftId: string; assetId: string }; res: ReadinessReport };
   loadDemoPreset: { req: { presetId: PresetId }; res: DashboardState };
+  loadCleanBaseline: { req: { presetId?: PresetId } | undefined; res: DashboardState };
   logStepCheck: { req: LogStepPayload; res: LogStepResponse };
   injectSimulatedEvent: { req: { event: SimulatedEvent }; res: DashboardState };
   triggerHeartbeatAudit: { req: { assetId: string }; res: HeartbeatAuditSummary };

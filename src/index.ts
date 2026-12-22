@@ -24,6 +24,7 @@ import {
   checkWorkflowGate,
   getDashboardState,
   injectSimulatedEvent,
+  loadCleanBaseline,
   loadDemoPreset,
   logStepCheck,
   requestWaiver,
@@ -125,6 +126,7 @@ resolver.define('triggerHeartbeatAudit', async ({ payload }: ResolverRequest) =>
   return publishedUrl === undefined ? summary : { ...summary, publishedUrl };
 });
 resolver.define('loadDemoPreset', ({ payload }: ResolverRequest) => loadDemoPreset(createHandlerDeps(), payload));
+resolver.define('loadCleanBaseline', ({ payload }: ResolverRequest) => loadCleanBaseline(createHandlerDeps(), payload));
 resolver.define('injectSimulatedEvent', ({ payload }: ResolverRequest) => injectSimulatedEvent(createHandlerDeps(), payload));
 resolver.define('getCurrentActor', () => fetchCurrentJiraActor());
 resolver.define('requestWaiver', async ({ payload }: ResolverRequest) =>

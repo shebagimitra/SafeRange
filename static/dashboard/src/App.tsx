@@ -1,4 +1,4 @@
-﻿import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { invoke, MOCK_MODE, openLink } from './bridge';
 import { Checklist } from './components/Checklist';
 import { TelemetryPanel, hbKey } from './components/Charts';
@@ -7,7 +7,7 @@ import { EvidenceInspector, TwgLinkList } from './components/Evidence';
 import { Header } from './components/Header';
 import { Launchpad } from './components/Launchpad';
 import { RovoPanel } from './components/RovoPanel';
-import { Sandbox, sandboxCards, type ActivityEntry, type SandboxCard } from './components/Sandbox';
+import { Sandbox, describeEvent, sandboxCards, type ActivityEntry, type SandboxCard } from './components/Sandbox';
 import { SwissCheese } from './components/SwissCheese';
 import { Waivers, type WaiverActor } from './components/Waivers';
 import type { DashboardState, PresetId, ReadinessReport, ValidationDecision } from './types';
@@ -177,15 +177,31 @@ export function App() {
 
   const inject = (card: SandboxCard) =>
     run(async () => {
+      const before = state;
       const next = await invoke('injectSimulatedEvent', { event: card.event });
       setState(next);
       setReport(next.lastReadiness);
-      addLog(`${card.title} (${card.event.type}) on ${card.event.shiftId}`);
-      setToast({ kind: 'ok', title: `${card.title} injected`, text: 'Re-running the readiness check.' });
+      const what = before ? describeEvent(card, before) : `${card.title} injected.`;
+      addLog(what);
+      setToast({ kind: 'ok', title: `${card.title} injected`, text: `${what} Re-running the readiness check.` });
       const result = await refreshReadiness(next.preset.activeShift.shiftId, next.preset.activeShift.assetId);
-      setToast({ kind: 'ok', title: `${card.title} injected`, text: `Readiness check now shows ${result.status.replace('_', ' ')}.` });
+      setToast({ kind: 'ok', title: `${card.title} injected`, text: `${what} Readiness check now shows ${result.status.replace('_', ' ')}.` });
     });
 
+  /** Judge Sandbox starting point: every layer green so each injected fault visibly changes one layer. */
+  const loadBaseline = () =>
+    run(async () => {
+      const next = await invoke('loadCleanBaseline', { presetId: state?.preset.presetId ?? 'chemical' });
+      setState(next);
+      setReport(null);
+      setHighlight(null);
+      setInspected(null);
+      setGateNonce((n) => n + 1);
+      const { shiftId, assetId, batchName } = next.preset.activeShift;
+      addLog(`All-Green Baseline loaded for ${batchName} (${shiftId}): current SOP, clean 6-day history, every step signed on time.`);
+      const result = await refreshReadiness(shiftId, assetId);
+      setToast({ kind: 'ok', title: 'All-Green Baseline loaded', text: `Readiness check shows ${result.status.replace('_', ' ')}. Inject a fault below to watch one layer react. The supervisor decides.` });
+    });
   const signOff = (stepId: string, operatorId: string, sensorValue: number | null) =>
     run(async () => {
       if (!shift) return;
@@ -277,7 +293,7 @@ export function App() {
             </div>
             <Waivers shift={shift} waivers={state.waivers} gate={gate} gateError={gateError} busy={busy} onRecheck={() => setGateNonce((n) => n + 1)} onRequest={requestWaiver} onApprove={approveWaiver} />
             <div className="grid-two">
-              <Sandbox cards={sandboxCards(state)} log={log} busy={busy} onInject={(c) => void inject(c)} />
+              <Sandbox cards={sandboxCards(state)} log={log} busy={busy} onInject={(c) => void inject(c)} onBaseline={() => void loadBaseline()} />
               <RovoPanel
                 batchName={shift.batchName}
                 shiftId={shift.shiftId}

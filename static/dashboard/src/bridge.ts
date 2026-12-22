@@ -57,16 +57,16 @@ export async function openLink(url: string): Promise<void> {
 }
 
 /**
- * Opens the Rovo chat with the SafeRange agent and a prefilled prompt (Forge only).
+ * Opens the Rovo chat on the SafeRange agent with an empty input, so the user types freely (no prompt is sent; Forge only).
  * Resolves true when Rovo opened; false in mock mode, outside Forge, or when Rovo is disabled or throws, so the UI can show a manual fallback.
  */
-export async function openRovoAgent(prompt: string): Promise<boolean> {
+export async function openRovoAgent(): Promise<boolean> {
   if (MOCK_MODE) return false;
   try {
     const { rovo } = await import('@forge/bridge');
     if (typeof rovo?.isEnabled !== 'function' || typeof rovo.open !== 'function') return false;
     if (!(await rovo.isEnabled())) return false;
-    await rovo.open({ type: 'forge', agentName: 'SafeRange Shift Reporter', agentKey: 'saferange-safety-advisor', prompt });
+    await rovo.open({ type: 'forge', agentName: 'SafeRange Shift Reporter', agentKey: 'saferange-safety-advisor' });
     return true;
   } catch {
     return false;

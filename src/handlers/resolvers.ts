@@ -15,7 +15,8 @@ import { verifySopRevision } from '../components/sop-verifier/index';
 import { AssetStatusSchema } from '../contracts/asset';
 import { FiniteNumber, NonEmptyString } from '../contracts/common';
 import { ReadinessReportSchema, type ReadinessReport } from '../contracts/readiness';
-import { PresetIdSchema, SimulatedEventSchema, type IndustryPreset } from '../contracts/sandbox';
+import { HeartbeatRecordSchema, type HeartbeatRecord } from '../contracts/heartbeat';
+import { IndustryPresetSchema, PresetIdSchema, SimulatedEventSchema, type IndustryPreset } from '../contracts/sandbox';
 import { ShiftRecordSchema, type ShiftRecord } from '../contracts/shift';
 import type { ValidationDecision } from '../contracts/validation';
 import type { WaiverRecord } from '../contracts/waiver';
@@ -73,6 +74,7 @@ const LogStepPayloadSchema = z.strictObject({
   sensorValue: FiniteNumber.nullable(),
 });
 const LoadPresetPayloadSchema = z.strictObject({ presetId: PresetIdSchema });
+const CleanBaselinePayloadSchema = z.strictObject({ presetId: PresetIdSchema.optional() });
 const InjectEventPayloadSchema = z.strictObject({ event: SimulatedEventSchema });
 const AuditPayloadSchema = z.strictObject({ assetId: NonEmptyString });
 const RequestWaiverPayloadSchema = z.strictObject({ shiftId: NonEmptyString, stepId: NonEmptyString, reason: z.string(), requestedBy: NonEmptyString });
@@ -177,7 +179,7 @@ export async function loadDemoPreset(deps: HandlerDeps, payload?: unknown): Prom
   if (raw === undefined || raw === null) {
     throw c8Error('load-preset', 'PRESET_NOT_FOUND', `no seed data for preset ${presetId}`);
   }
-  const preset = parseIndustryPreset(raw);
+  const preset = alignToToday(parseIndustryPreset(raw), deps.clock.nowIso());
   await writeKey(deps, presetActiveKey(), preset, 'activate-preset');
   await writeKey(deps, shiftKey(preset.activeShift.shiftId), preset.activeShift, 'activate-preset');
   // Clean slate for judges: waivers from an earlier run of this shift must not survive a preset reload.
@@ -212,7 +214,8 @@ export async function injectSimulatedEvent(deps: HandlerDeps, payload?: unknown)
   // shift:<id> holds the live checklist (e.g. steps signed via logStepCheck); preset:active only holds the seed snapshot.
   const liveShift = await readOptional(deps, shiftKey(stored.activeShift.shiftId), ShiftRecordSchema, 'load-shift');
   const preset = liveShift === undefined ? stored : { ...stored, activeShift: liveShift };
-  const next = applySimulatedEvent(preset, event);
+  const applied = applySimulatedEvent(preset, event);
+  const next = event.type === 'SENSOR_SPIKE' ? signSpikedStepOnTime(applied, event.payload.stepId) : applied;
   await writeKey(deps, presetActiveKey(), next, 'apply-event');
   await writeKey(deps, shiftKey(next.activeShift.shiftId), next.activeShift, 'apply-event');
   await writeKey(deps, sopFallbackKey(next.sop.sopId), next.sop, 'apply-event');
@@ -220,6 +223,72 @@ export async function injectSimulatedEvent(deps: HandlerDeps, payload?: unknown)
   return dashboardStateFor(deps, next);
 }
 
+/**
+ * "Clean Baseline (All Green)" scenario: reloads the active preset (default chemical) and makes every safety layer pass so judges can inject faults one at a time.
+ * Sets sopVersionUsed to the latest approved version, clears waivers, replaces heartbeats:<assetId> with 6 clean days (0 min late, no missing steps, peak sensor ~75% of the limit),
+ * clears asset maintenance/calibration warnings in the stored preset, schedules every step 1-4 h ahead of the clock and signs them all off on time.
+ * Live Jira data still wins for Equipment: an open live ticket on the asset keeps that layer at WARN until it is closed.
+ * IN: deps: HandlerDeps; payload: unknown (optional { presetId }, no extra keys; defaults to the stored active preset, else 'chemical').
+ * OUT: DashboardState for the baseline (also stored as preset:active, shift:<id>, heartbeats:<assetId>, waivers:<shiftId>).
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); everything loadDemoPreset can throw; ('C8', 'clean-baseline', 'BASELINE_INVALID').
+ */
+export async function loadCleanBaseline(deps: HandlerDeps, payload?: unknown): Promise<DashboardState> {
+  const { presetId: requested } = parsePayload(CleanBaselinePayloadSchema, payload ?? {});
+  const stored = await readOptional(deps, presetActiveKey(), IndustryPresetSchema, 'load-preset');
+  const presetId = requested ?? stored?.presetId ?? 'chemical';
+  const { preset: seeded } = await loadDemoPreset(deps, { presetId });
+  const nowIso = deps.clock.nowIso();
+  const nowMs = Date.parse(nowIso);
+  const sop = seeded.sop;
+  const steps = seeded.activeShift.steps.map((step, index) => {
+    const scheduledAtIso = isoFromMs(nowMs + (index + 1) * HOUR_MS);
+    return { ...step, scheduledAtIso, completedAtIso: nowIso, operatorId: SANDBOX_OPERATOR, sensorValue: null as number | null };
+  });
+  const assetId = seeded.activeShift.assetId;
+  const limit = [...seeded.heartbeats].reverse().find((record) => record.assetId === assetId && record.sensorUpperLimit !== null)?.sensorUpperLimit ?? null;
+  const safeReading = limit === null ? null : Math.round(limit * BASELINE_SENSOR_RATIO * 100) / 100;
+  const sensorStep = steps[1] ?? steps[0];
+  const withSensor = steps.map((step) => (step === sensorStep && safeReading !== null ? { ...step, sensorValue: safeReading } : step));
+  const today = utcDate(nowIso);
+  const heartbeats: HeartbeatRecord[] = Array.from({ length: BASELINE_DAYS }, (_, i) =>
+    HeartbeatRecordSchema.parse({
+      dateIso: utcDate(shiftIso(`${today}T00:00:00Z`, i - BASELINE_DAYS)),
+      shiftId: `${seeded.activeShift.shiftId}-BASELINE-${i + 1}`,
+      assetId,
+      lateMinutes: 0,
+      missingStepIds: [],
+      maxSensorReading: safeReading,
+      sensorUpperLimit: limit,
+      activeWaiverCount: 0,
+      auditStatus: 'OK',
+    }),
+  );
+  const parsed = IndustryPresetSchema.safeParse({
+    ...seeded,
+    assets: seeded.assets.map((asset) => ({
+      ...asset,
+      operationalState: 'OPERATIONAL',
+      openMaintenanceIssueKeys: [],
+      calibrationDueIso: isoFromMs(nowMs + BASELINE_CALIBRATION_DAYS * DAY_MS),
+    })),
+    heartbeats: [...seeded.heartbeats.filter((record) => record.assetId !== assetId), ...heartbeats],
+    activeShift: { ...seeded.activeShift, sopVersionUsed: sop.latestApprovedVersion, steps: withSensor },
+  });
+  if (!parsed.success) {
+    throw c8Error('clean-baseline', 'BASELINE_INVALID', z.prettifyError(parsed.error), parsed.error);
+  }
+  const preset = parsed.data;
+  const shiftId = preset.activeShift.shiftId;
+  await writeKey(deps, presetActiveKey(), preset, 'clean-baseline');
+  await writeKey(deps, shiftKey(shiftId), preset.activeShift, 'clean-baseline');
+  await writeKey(deps, waiversKey(shiftId), [], 'clean-baseline');
+  await writeKey(deps, heartbeatsKey(assetId), heartbeats, 'clean-baseline');
+  for (const asset of preset.assets) {
+    await writeKey(deps, assetFallbackKey(asset.assetId), asset, 'clean-baseline');
+  }
+  logger.info('clean-baseline', 'clean baseline loaded', { presetId, shiftId });
+  return dashboardStateFor(deps, preset);
+}
 /**
  * Dashboard-triggered heartbeat audit for one asset, using the same append-and-publish path as the scheduled trigger.
  * A known asset without the active shift is audited with no shifts (C6 then reports "no active shifts").
@@ -345,6 +414,49 @@ function withDeadlines<T extends { stepId: string; scheduledAtIso: string }>(ste
     const time = Object.hasOwn(deadlines, step.stepId) ? deadlines[step.stepId] : undefined;
     return time === undefined ? step : { ...step, scheduledAtIso: `${step.scheduledAtIso.slice(0, 10)}T${time}Z` };
   });
+}
+const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+const BASELINE_DAYS = 6;
+const BASELINE_SENSOR_RATIO = 0.75;
+const BASELINE_CALIBRATION_DAYS = 90;
+const SANDBOX_OPERATOR = 'sandbox-operator';
+const utcDate = (iso: string): string => iso.slice(0, 10);
+/** ISO UTC string in the seed format (no ".000" milliseconds). */
+const isoFromMs = (ms: number): string => new Date(ms).toISOString().replace('.000Z', 'Z');
+const shiftIso = (iso: string, days: number): string => isoFromMs(Date.parse(iso) + days * DAY_MS);
+/** Whole UTC days from the preset's active shift date to the UTC date of nowIso. Positive when the clock is later. */
+function wholeDayOffset(preset: IndustryPreset, nowIso: string): number {
+  const first = preset.activeShift.steps[0];
+  if (first === undefined) return 0;
+  const shiftDay = Date.parse(`${utcDate(first.scheduledAtIso)}T00:00:00Z`);
+  const today = Date.parse(`${utcDate(nowIso)}T00:00:00Z`);
+  return Number.isFinite(shiftDay) && Number.isFinite(today) ? Math.round((today - shiftDay) / DAY_MS) : 0;
+}
+/**
+ * Moves the seed's dates forward by the whole-day offset so the active shift belongs to today's UTC date (no false multi-hour lateness on a later live day).
+ * Only a positive offset is applied: a clock on or before the seed date leaves the preset exactly as seeded.
+ */
+function alignToToday(preset: IndustryPreset, nowIso: string): IndustryPreset {
+  const offset = wholeDayOffset(preset, nowIso);
+  if (offset <= 0) return preset;
+  return IndustryPresetSchema.parse({
+    ...preset,
+    assets: preset.assets.map((asset) => ({ ...asset, calibrationDueIso: shiftIso(asset.calibrationDueIso, offset) })),
+    heartbeats: preset.heartbeats.map((record) => ({ ...record, dateIso: utcDate(shiftIso(`${record.dateIso}T00:00:00Z`, offset)) })),
+    activeShift: { ...preset.activeShift, steps: preset.activeShift.steps.map((step) => ({ ...step, scheduledAtIso: shiftIso(step.scheduledAtIso, offset) })) },
+  });
+}
+/** A sensor spike isolates the reading: an unsigned step is signed exactly on its deadline so no late sign-off is implied. */
+function signSpikedStepOnTime(preset: IndustryPreset, stepId: string): IndustryPreset {
+  const steps = preset.activeShift.steps.map((step) =>
+    step.stepId === stepId && step.completedAtIso === null ? { ...step, completedAtIso: step.scheduledAtIso, operatorId: step.operatorId ?? SANDBOX_OPERATOR } : step,
+  );
+  const parsed = IndustryPresetSchema.safeParse({ ...preset, activeShift: { ...preset.activeShift, steps } });
+  if (!parsed.success) {
+    throw c8Error('apply-event', 'SHIFT_INVALID', z.prettifyError(parsed.error), parsed.error);
+  }
+  return parsed.data;
 }
 async function dashboardStateFor(deps: HandlerDeps, preset: IndustryPreset): Promise<DashboardState> {
   // `shift:<id>` is the single source of truth for the live checklist; preset.activeShift is only the seed snapshot.

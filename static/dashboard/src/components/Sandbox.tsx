@@ -1,5 +1,5 @@
 import type { DashboardState, SimulatedEvent } from '../types';
-import { nextVersion } from '../util';
+import { formatVersion, nextVersion } from '../util';
 
 export interface SandboxCard {
   title: string;
@@ -41,6 +41,21 @@ export function sandboxCards(state: DashboardState): SandboxCard[] {
   ];
 }
 
+/** Plain-English "what changed" for a Judge Sandbox click: what happened and which layer reacts. `before` is the state the event was applied to. */
+export function describeEvent(card: SandboxCard, before: DashboardState): string {
+  const { event } = card;
+  const limit = [...before.preset.heartbeats].reverse().find((hb) => hb.sensorUpperLimit !== null)?.sensorUpperLimit ?? null;
+  switch (event.type) {
+    case 'LATE_SIGN_OFF':
+      return `${card.title} injected on ${event.payload.stepId} \u2014 signed ${event.payload.lateMinutes} min after its deadline. Check the Today (Live) bar in Sign-Off Lateness Trend; the Workflow Gate order check also re-runs.`;
+    case 'SENSOR_SPIKE':
+      return `${card.title} injected on ${event.payload.stepId} \u2014 reading jumped to ${event.payload.sensorValue}${limit === null ? '' : ` (safe limit: ${limit})`}. Check the Today (Live) bar in Peak Sensor vs. Safe Limit and the Drift Trend shield.`;
+    case 'SOP_VERSION_BUMP':
+      return `${card.title} \u2014 latest approved SOP bumped to ${formatVersion(event.payload.newVersion)} ahead of this shift (still on ${formatVersion(before.preset.activeShift.sopVersionUsed)}). SOP Revision Match shield is now FAIL (HOLD).`;
+    case 'MISSED_CHECK':
+      return `${card.title} \u2014 ${event.payload.stepId} sign-off removed. Workflow Gate is now BLOCKED until it is signed or waived.`;
+  }
+}
 export interface ActivityEntry {
   at: string;
   text: string;
@@ -51,12 +66,17 @@ interface Props {
   log: ActivityEntry[];
   busy: boolean;
   onInject: (card: SandboxCard) => void;
+  onBaseline: () => void;
 }
 
-export function Sandbox({ cards, log, busy, onInject }: Props) {
+export function Sandbox({ cards, log, busy, onInject, onBaseline }: Props) {
   return (
     <section className="panel" aria-labelledby="sb-h">
       <div className="panel-head"><h2 id="sb-h">Judge Sandbox</h2></div>
+      <div className="baseline-row">
+        <button className="btn-primary" disabled={busy} onClick={onBaseline}>Load All-Green Baseline</button>
+        <p className="muted small">Start with all 4 safety layers green, then inject faults below to watch each layer react.</p>
+      </div>
       <p className="muted small">Inject a simulated fault. The readiness check re-runs automatically so you can watch the layers react.</p>
       <div className="fault-grid">
         {cards.map((card) => (

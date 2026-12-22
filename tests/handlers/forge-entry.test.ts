@@ -1,7 +1,7 @@
 // Forge entrypoint adapter tests (offline). @forge/kvs is mocked with an in-memory map; handlers/components run for real.
 // Covers: resolver registration + { payload } unwrapping, workflow validator { result, errorMessage } mapping and fail-closed,
 // Rovo action delegation (incl. active-preset defaults), and scheduled trigger delegation.
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const store = vi.hoisted(() => new Map<string, unknown>());
 vi.mock('@forge/kvs', () => ({
@@ -55,6 +55,7 @@ const RESOLVER_NAMES = [
   'getCurrentActor',
   'getDashboardState',
   'injectSimulatedEvent',
+  'loadCleanBaseline',
   'loadDemoPreset',
   'logStepCheck',
   'requestWaiver',
@@ -81,7 +82,7 @@ beforeEach(() => {
 });
 
 describe('resolver registration', () => {
-  it('registers all twelve dashboard resolver functions and no others', async () => {
+  it('registers all thirteen dashboard resolver functions and no others', async () => {
     await seedActivePreset();
     const settled = await Promise.allSettled(RESOLVER_NAMES.map((name) => definition(name)({ payload: {} })));
     for (const outcome of settled) {
@@ -290,3 +291,39 @@ describe('heartbeatTrigger', () => {
   });
 });
 
+describe('live clock on a later UTC day (date alignment, spike isolation, clean baseline)', () => {
+  type StepView = { stepId: string; scheduledAtIso: string; completedAtIso: string | null; sensorValue: number | null };
+  type StateView = { preset: { sop: { latestApprovedVersion: string }; activeShift: { shiftId: string; sopVersionUsed: string; steps: StepView[] } } };
+  const LIVE_NOW = '2026-12-23T10:00:00Z';
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(LIVE_NOW));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  it('loadDemoPreset moves the active shift onto today UTC date', async () => {
+    const state = (await definition('loadDemoPreset')({ payload: { presetId: 'chemical' } })) as StateView;
+    expect(state.preset.activeShift.steps.every((s) => s.scheduledAtIso.startsWith('2026-12-23'))).toBe(true);
+  });
+  it('a SENSOR_SPIKE signs the step on its deadline instead of creating lateness', async () => {
+    const loaded = (await definition('loadDemoPreset')({ payload: { presetId: 'chemical' } })) as StateView;
+    const { shiftId, steps } = loaded.preset.activeShift;
+    const target = steps[1] as StepView;
+    const event = { type: 'SENSOR_SPIKE', shiftId, assetId: ASSET_ID, payload: { stepId: target.stepId, sensorValue: 96.5 } };
+    const next = (await definition('injectSimulatedEvent')({ payload: { event } })) as StateView;
+    const step = next.preset.activeShift.steps.find((s) => s.stepId === target.stepId);
+    expect(step?.sensorValue).toBe(96.5);
+    expect(step?.completedAtIso).toBe(step?.scheduledAtIso);
+  });
+  it('loadCleanBaseline matches the SOP version and signs every step on time ahead of the live clock', async () => {
+    const state = (await definition('loadCleanBaseline')({})) as StateView;
+    const { activeShift, sop } = state.preset;
+    expect(activeShift.sopVersionUsed).toBe(sop.latestApprovedVersion);
+    const nowMs = Date.parse(LIVE_NOW);
+    for (const step of activeShift.steps) {
+      expect(Date.parse(step.scheduledAtIso)).toBeGreaterThan(nowMs);
+      expect(Date.parse(step.completedAtIso ?? '')).toBeLessThanOrEqual(Date.parse(step.scheduledAtIso));
+    }
+  });
+});

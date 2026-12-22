@@ -23,6 +23,7 @@ import {
   checkWorkflowGate,
   getDashboardState,
   injectSimulatedEvent,
+  loadCleanBaseline,
   loadDemoPreset,
   logStepCheck,
   requestWaiver,
@@ -587,5 +588,114 @@ describe('resolvers.checkWorkflowGate', () => {
     await expectC8(checkWorkflowGate(makeEnv().deps, { shiftId: '' }), 'validate-payload', 'PAYLOAD_INVALID');
     await expectC8(checkWorkflowGate(makeEnv().deps, { shiftId: SHIFT_ID, x: 1 }), 'validate-payload', 'PAYLOAD_INVALID');
     await expectC8(checkWorkflowGate(makeEnv({ seedStorage: false }).deps, { shiftId: SHIFT_ID }), 'load-shift', 'SHIFT_NOT_FOUND');
+  });
+});
+
+describe('resolvers.loadDemoPreset date alignment (real seeds, live clock on a later day)', () => {
+  const seeds = createSeedLoader({ chemical: chemicalSeed, nuclear: nuclearSeed, explosives: explosivesSeed });
+  const SEED_DAY = '2026-12-21';
+  it('shifts step deadlines, heartbeat dates and calibration dates forward by the whole-day offset', async () => {
+    const base = makeEnv({ seedStorage: false, nowIso: `${SEED_DAY}T09:00:00Z` });
+    Object.assign(base.deps.seeds, seeds);
+    const seeded = (await loadDemoPreset(base.deps, { presetId: 'chemical' })).preset;
+    const later = makeEnv({ seedStorage: false, nowIso: '2026-12-23T10:00:00Z' });
+    Object.assign(later.deps.seeds, seeds);
+    const shifted = (await loadDemoPreset(later.deps, { presetId: 'chemical' })).preset;
+    const plusTwoDays = (iso: string): string => new Date(Date.parse(iso) + 2 * 86_400_000).toISOString().replace('.000Z', 'Z');
+    expect(shifted.activeShift.steps.map((s) => s.scheduledAtIso)).toEqual(seeded.activeShift.steps.map((s) => plusTwoDays(s.scheduledAtIso)));
+    expect(shifted.activeShift.steps.every((s) => s.scheduledAtIso.startsWith('2026-12-23'))).toBe(true);
+    expect(shifted.heartbeats.map((h) => h.dateIso)).toEqual(seeded.heartbeats.map((h) => plusTwoDays(`${h.dateIso}T00:00:00Z`).slice(0, 10)));
+    expect(shifted.assets.map((a) => a.calibrationDueIso)).toEqual(seeded.assets.map((a) => plusTwoDays(a.calibrationDueIso)));
+    expect(later.store.get(shiftKey(shifted.activeShift.shiftId))).toEqual(shifted.activeShift);
+  });
+  it('changes nothing when the clock is on the seed date', async () => {
+    const env = makeEnv({ seedStorage: false, nowIso: `${SEED_DAY}T23:30:00Z` });
+    Object.assign(env.deps.seeds, seeds);
+    const loaded = (await loadDemoPreset(env.deps, { presetId: 'chemical' })).preset;
+    expect(loaded).toEqual(parseIndustryPreset(await seeds.loadPreset('chemical')));
+  });
+  it('keeps a live sign-off on the same UTC day as its deadline instead of ~1420 min late', async () => {
+    const env = makeEnv({ seedStorage: false, nowIso: '2026-12-22T00:20:00Z' });
+    Object.assign(env.deps.seeds, seeds);
+    const loaded = (await loadDemoPreset(env.deps, { presetId: 'chemical' })).preset;
+    const first = loaded.activeShift.steps[0];
+    expect(first?.scheduledAtIso.slice(0, 10)).toBe('2026-12-22');
+    const signed = await logStepCheck(env.deps, { shiftId: loaded.activeShift.shiftId, stepId: first?.stepId, operatorId: 'op-1', sensorValue: null });
+    const step = signed.steps[0];
+    const lateMin = (Date.parse(step?.completedAtIso ?? '') - Date.parse(step?.scheduledAtIso ?? '')) / 60_000;
+    expect(lateMin).toBeLessThan(0);
+  });
+});
+
+describe('resolvers.injectSimulatedEvent SENSOR_SPIKE isolation', () => {
+  const spike = (stepId: string) => ({ event: { type: 'SENSOR_SPIKE', shiftId: SHIFT_ID, assetId: ASSET_ID, payload: { stepId, sensorValue: 96.5 } } });
+  it('signs an unsigned step exactly on its deadline so the spike creates no lateness', async () => {
+    const env = makeEnv();
+    const state = await injectSimulatedEvent(env.deps, spike('step-2'));
+    const step = state.preset.activeShift.steps.find((s) => s.stepId === 'step-2');
+    expect(step?.sensorValue).toBe(96.5);
+    expect(step?.completedAtIso).toBe(step?.scheduledAtIso);
+    expect(step?.operatorId).toBe('sandbox-operator');
+    expect(ShiftRecordSchema.parse(env.store.get(shiftKey(SHIFT_ID)))).toEqual(state.preset.activeShift);
+  });
+  it('leaves an existing sign-off time and operator untouched', async () => {
+    const env = makeEnv();
+    const before = shift.steps.find((s) => s.stepId === 'step-1');
+    const state = await injectSimulatedEvent(env.deps, spike('step-1'));
+    const step = state.preset.activeShift.steps.find((s) => s.stepId === 'step-1');
+    expect(step?.completedAtIso).toBe(before?.completedAtIso);
+    expect(step?.operatorId).toBe(before?.operatorId);
+    expect(step?.sensorValue).toBe(96.5);
+  });
+});
+
+describe('resolvers.loadCleanBaseline', () => {
+  const seeds = createSeedLoader({ chemical: chemicalSeed, nuclear: nuclearSeed, explosives: explosivesSeed });
+  const NOW_LIVE = '2026-12-23T10:00:00Z';
+  /** Serve the registries loadDemoPreset wrote, as the live clients would. */
+  function baselineEnv(): Env {
+    const env = makeEnv({ seedStorage: false, nowIso: NOW_LIVE });
+    Object.assign(env.deps.seeds, seeds);
+    env.clients.getAssetStatus.mockImplementation((assetId: string) => Promise.resolve(structuredClone(env.store.get(assetFallbackKey(assetId)) ?? null)));
+    env.clients.getSopMetadata.mockImplementation((sopId: string) => Promise.resolve(structuredClone(env.store.get(sopFallbackKey(sopId)) ?? null)));
+    env.clients.getTwgLinks.mockImplementation((assetId: string) => Promise.resolve(structuredClone(env.store.get(twgFallbackKey(assetId)) ?? [])));
+    return env;
+  }
+  it('produces a PASS Readiness Check with 4 PASS layers and an ALLOWED Workflow Gate', async () => {
+    const env = baselineEnv();
+    const state = await loadCleanBaseline(env.deps);
+    const { shiftId, assetId } = state.preset.activeShift;
+    const report = await runReadinessCheck(env.deps, { shiftId, assetId });
+    expect(report.status).toBe('PASS');
+    expect(report.checks.map((c) => `${c.code}:${c.status}`)).toEqual(['ASSET:PASS', 'SOP:PASS', 'DRIFT:PASS', 'TWG:PASS']);
+    const gate = await checkWorkflowGate(env.deps, { shiftId });
+    expect(gate.allowed).toBe(true);
+    expect(gate.blockingReasons).toEqual([]);
+  });
+  it('matches the SOP version, clears waivers, writes 6 clean days and schedules steps 1h, 2h, ... ahead and signed on time', async () => {
+    const env = baselineEnv();
+    env.store.set(waiversKey('CHEM-107'), [structuredClone(waiver)]);
+    const state = await loadCleanBaseline(env.deps, { presetId: 'chemical' });
+    const { activeShift, sop } = state.preset;
+    expect(activeShift.sopVersionUsed).toBe(sop.latestApprovedVersion);
+    expect(env.store.get(waiversKey(activeShift.shiftId))).toEqual([]);
+    const beats = env.store.get(heartbeatsKey(activeShift.assetId)) as HeartbeatRecord[];
+    expect(beats).toHaveLength(6);
+    expect(beats.map((b) => b.dateIso)).toEqual(['2026-12-17', '2026-12-18', '2026-12-19', '2026-12-20', '2026-12-21', '2026-12-22']);
+    for (const beat of beats) {
+      expect(beat).toMatchObject({ lateMinutes: 0, missingStepIds: [], auditStatus: 'OK' });
+      expect(beat.sensorUpperLimit).not.toBeNull();
+      expect(beat.maxSensorReading).toBeCloseTo((beat.sensorUpperLimit ?? 0) * 0.75, 1);
+    }
+    const nowMs = Date.parse(NOW_LIVE);
+    activeShift.steps.forEach((step, i) => {
+      expect(Date.parse(step.scheduledAtIso)).toBe(nowMs + (i + 1) * 3_600_000);
+      expect(Date.parse(step.completedAtIso ?? '')).toBeLessThanOrEqual(Date.parse(step.scheduledAtIso));
+    });
+    expect(env.store.get(shiftKey(activeShift.shiftId))).toEqual(activeShift);
+    expect(env.store.get(presetActiveKey())).toEqual(state.preset);
+  });
+  it('rejects unknown payload keys', async () => {
+    await expectC8(loadCleanBaseline(baselineEnv().deps, { presetId: 'chemical', extra: 1 }), 'validate-payload', 'PAYLOAD_INVALID');
   });
 });

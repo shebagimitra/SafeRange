@@ -195,7 +195,7 @@ describe('dashboard (mock mode)', () => {
     await ready();
     const before = calls.filter((c) => c === 'runReadinessCheck').length;
     await user.click(screen.getByRole('button', { name: /Late Sign-Off \+45m/ }));
-    expect(await screen.findByText(/LATE_SIGN_OFF\) on CHEM-107/)).toBeInTheDocument();
+    expect(await within(await screen.findByRole('list', { name: 'Activity log' })).findByText(/signed 45 min after its deadline/)).toBeInTheDocument();
     await waitFor(() => expect(calls.filter((c) => c === 'runReadinessCheck').length).toBeGreaterThan(before));
     expect(screen.getByTestId('readiness-badge')).toHaveTextContent('HOLD');
     expect(screen.getByRole('status')).toHaveTextContent(/Late Sign-Off \+45m injected/);
@@ -303,23 +303,23 @@ describe('dashboard (mock mode)', () => {
     expect(await screen.findByText('Prompt copied')).toBeInTheDocument();
   });
 
-  it('opens the SafeRange agent in Rovo with the prompt when the Ask SafeRange in Rovo button is clicked', async () => {
+  it('opens the SafeRange agent in Rovo without a prompt when the Open SafeRange in Rovo button is clicked', async () => {
     const user = userEvent.setup();
     const open = vi.spyOn(bridge, 'openRovoAgent').mockResolvedValue(true);
     render(<App />);
     await ready();
-    await user.click(screen.getByRole('button', { name: 'Ask SafeRange in Rovo' }));
-    expect(open).toHaveBeenCalledWith('Brief me on Water Distillation Trainer Run 107 (CHEM-107) before handover.');
+    await user.click(screen.getByRole('button', { name: 'Open SafeRange in Rovo' }));
+    expect(open).toHaveBeenCalledWith();
     expect(screen.queryByText(/Copied prompt/)).not.toBeInTheDocument();
   });
   it('copies the prompt and shows the inline fallback when Rovo cannot be opened (mock mode)', async () => {
     const user = userEvent.setup();
     render(<App />);
     await ready();
-    await user.click(screen.getByRole('button', { name: 'Ask SafeRange in Rovo' }));
+    await user.click(screen.getByRole('button', { name: 'Open SafeRange in Rovo' }));
     expect(await screen.findByText(/Copied prompt \u2014 click Ask Rovo in the top-right bar/)).toBeInTheDocument();
     expect(await navigator.clipboard.readText()).toBe('Brief me on Water Distillation Trainer Run 107 (CHEM-107) before handover.');
-    await expect(bridge.openRovoAgent('x')).resolves.toBe(false);
+    await expect(bridge.openRovoAgent()).resolves.toBe(false);
   });
   it('answers every resolver for every preset, including the typed logStepCheck', async () => {
     for (const preset of PRESETS) {
@@ -587,10 +587,55 @@ describe('P7 judge polish', () => {
     await user.click(screen.getByRole('button', { name: 'Explosives' }));
     await waitFor(() => expect(screen.getByRole('option', { name: 'E3 \u00b7 Record ambient temperature' })).toBeInTheDocument());
   });
+  it('Load All-Green Baseline shows 4 PASS layers and an ALLOWED gate', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    await user.click(screen.getByRole('button', { name: 'Load All-Green Baseline' }));
+    await waitFor(() => expect(screen.getByTestId('readiness-badge')).toHaveTextContent('PASS'));
+    const svg = screen.getByRole('img', { name: /Safety barrier diagram/ });
+    for (const name of ['Equipment & Calibration', 'SOP Revision Match', 'Drift Trend', 'Linked Evidence (TWG)']) {
+      expect(within(svg).getByText(`${name}: PASS`)).toBeInTheDocument();
+    }
+    expect(screen.queryByTestId('adopt-sop')).not.toBeInTheDocument();
+  });
+
+  it('Sensor Spike 96.5 adds a red Today (Live) over-limit bar to Peak Sensor vs. Safe Limit and explains what changed', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    await user.click(screen.getByRole('button', { name: /Sensor Spike 96\.5/ }));
+    const live = await screen.findByTestId('live-sensor');
+    expect(live).toHaveTextContent('Today (Live)');
+    expect(live).toHaveTextContent('OVER LIMIT');
+    expect(live).toHaveTextContent('96.5 / 28 (345% \u2014 OVER LIMIT)');
+    expect(within(screen.getByRole('list', { name: 'Activity log' })).getByText(/reading jumped to 96\.5 \(safe limit: 28\)/)).toBeInTheDocument();
+    // The spike alone must not fabricate a late sign-off.
+    expect(screen.getByTestId('live-lateness')).toHaveTextContent('0');
+  });
   it('names the deployed Rovo agent SafeRange Shift Reporter', async () => {
     render(<App />);
     await ready();
     expect(screen.getByRole('heading', { name: 'Ask SafeRange (Rovo)' }).closest('section')).toHaveTextContent('SafeRange Shift Reporter');
     expect(document.body.textContent).not.toContain('Safety Advisor');
+  });
+});
+
+// Resets the module registry, so it runs last: the mock bridge state of earlier tests is no longer needed.
+describe('openRovoAgent (live bridge)', () => {
+  it('openRovoAgent opens the SafeRange agent with no prompt field', async () => {
+    const open = vi.fn().mockResolvedValue(undefined);
+    vi.resetModules();
+    vi.stubEnv('VITE_MOCK_MODE', 'false');
+    vi.doMock('@forge/bridge', () => ({ rovo: { isEnabled: () => Promise.resolve(true), open } }));
+    const live = await import('../src/bridge');
+    await expect(live.openRovoAgent()).resolves.toBe(true);
+    expect(open).toHaveBeenCalledTimes(1);
+    const arg = open.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(arg).toEqual({ type: 'forge', agentName: 'SafeRange Shift Reporter', agentKey: 'saferange-safety-advisor' });
+    expect('prompt' in arg).toBe(false);
+    vi.doUnmock('@forge/bridge');
+    vi.unstubAllEnvs();
+    vi.resetModules();
   });
 });

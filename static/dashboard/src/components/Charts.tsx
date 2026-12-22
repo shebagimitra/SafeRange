@@ -14,18 +14,41 @@ const PAD = { l: 44, r: 16, t: 14, b: 34 };
 interface ChartProps {
   heartbeats: Heartbeat[];
   highlightKey: string | null;
+  /** Today's live shift readings; undefined (or null fields) when nothing has been signed or measured yet. */
+  live?: LiveToday | undefined;
 }
 
+/** Today's live numbers computed from the active shift's steps (display only; safety verdicts stay in the backend). */
+export interface LiveToday {
+  /** Largest minutes any signed step was past its deadline, or null when no step is signed off. */
+  lateMinutes: number | null;
+  /** Highest sensor reading on any step, or null when none. */
+  sensorReading: number | null;
+  /** Safe limit from the most recent heartbeat that recorded one. */
+  sensorLimit: number | null;
+}
+
+export function liveToday(state: DashboardState): LiveToday | undefined {
+  const steps = state.preset.activeShift.steps;
+  const signed = steps.filter((s) => s.completedAtIso !== null);
+  const readings = steps.map((s) => s.sensorValue).filter((v): v is number => v !== null);
+  if (signed.length === 0 && readings.length === 0) return undefined;
+  const late = signed.map((s) => Math.max(0, Math.floor((Date.parse(s.completedAtIso as string) - Date.parse(s.scheduledAtIso)) / 60000)));
+  const limit = [...state.preset.heartbeats].reverse().find((hb) => hb.sensorUpperLimit !== null)?.sensorUpperLimit ?? null;
+  return { lateMinutes: late.length > 0 ? Math.max(...late) : null, sensorReading: readings.length > 0 ? Math.max(...readings) : null, sensorLimit: limit };
+}
 export const hbKey = (hb: Heartbeat): string => `${hb.dateIso}|${hb.shiftId}`;
 
 /** Bars of lateMinutes per heartbeat with dashed Drift Warning (15) and Drift Critical (45) reference lines. */
-export function LatenessChart({ heartbeats, highlightKey }: ChartProps) {
+export function LatenessChart({ heartbeats, highlightKey, live }: ChartProps) {
   const [sel, setSel] = useState<number | null>(null);
-  const yMax = Math.max(60, Math.ceil(Math.max(0, ...heartbeats.map((h) => h.lateMinutes)) / 10) * 10 + 5);
+  const yMax = Math.max(60, Math.ceil(Math.max(0, live?.lateMinutes ?? 0, ...heartbeats.map((h) => h.lateMinutes)) / 10) * 10 + 5);
   const innerW = W - PAD.l - PAD.r;
   const innerH = H - PAD.t - PAD.b;
   const y = (v: number): number => PAD.t + innerH - (v / yMax) * innerH;
-  const slot = heartbeats.length > 0 ? innerW / heartbeats.length : innerW;
+  const liveLate = live?.lateMinutes ?? null;
+  const slots = heartbeats.length + (liveLate !== null ? 1 : 0);
+  const slot = slots > 0 ? innerW / slots : innerW;
   const barW = Math.min(36, slot * 0.6);
   const chosen = sel !== null ? heartbeats[sel] : undefined;
   const tone = (m: number): string => (m >= CRIT_MIN ? 'bar-crit' : m >= WARN_MIN ? 'bar-warn' : 'bar-ok');
@@ -64,6 +87,14 @@ export function LatenessChart({ heartbeats, highlightKey }: ChartProps) {
             </g>
           );
         })}
+        {liveLate !== null && (
+          <g className="bar-group live" data-testid="live-lateness">
+            <title>{`Today (Live): ${liveLate} min late`}</title>
+            <rect x={PAD.l + slot * heartbeats.length + slot / 2 - barW / 2} y={y(liveLate)} width={barW} height={Math.max(1, PAD.t + innerH - y(liveLate))} rx={3} className={`bar ${tone(liveLate)}`} />
+            <text x={PAD.l + slot * heartbeats.length + slot / 2} y={y(liveLate) - 4} textAnchor="middle" className="bar-val">{liveLate}</text>
+            <text x={PAD.l + slot * heartbeats.length + slot / 2} y={H - 12} textAnchor="middle" className="axis">Today (Live)</text>
+          </g>
+        )}
       </svg>
       <p className="muted small" aria-live="polite">
         {chosen ? `${chosen.dateIso} (${chosen.shiftId}): ${chosen.lateMinutes} min late` : 'Hover or focus a bar for details. Bars turn amber at 15 min and red at 45 min.'}
@@ -73,7 +104,11 @@ export function LatenessChart({ heartbeats, highlightKey }: ChartProps) {
 }
 
 /** Peak sensor reading as a share of the safe limit, flagged at 90% and above. */
-export function SensorBars({ heartbeats, highlightKey }: ChartProps) {
+export function SensorBars({ heartbeats, highlightKey, live }: ChartProps) {
+  const liveReading = live?.sensorReading ?? null;
+  const liveLimit = live?.sensorLimit ?? null;
+  const liveRatio = liveReading !== null && liveLimit !== null && liveLimit > 0 ? liveReading / liveLimit : null;
+  const liveTone = liveRatio === null ? 'g-ok' : liveRatio >= 1 ? 'g-crit' : liveRatio >= SENSOR_WARN_RATIO ? 'g-warn' : 'g-ok';
   return (
     <div className="chart">
       <h3>Peak Sensor vs. Safe Limit</h3>
@@ -101,6 +136,24 @@ export function SensorBars({ heartbeats, highlightKey }: ChartProps) {
             </li>
           );
         })}
+        {liveReading !== null && (
+          <li className="gauge live" data-testid="live-sensor">
+            <span className="g-date">Today (Live)</span>
+            {liveRatio !== null && liveLimit !== null ? (
+              <>
+                <span className="g-track" role="meter" aria-label="Today (Live) peak sensor" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(Math.min(100, liveRatio * 100))}>
+                  <span className={`g-fill ${liveTone}`} style={{ width: `${Math.min(100, liveRatio * 100)}%` }} />
+                  <span className="g-mark" style={{ left: `${SENSOR_WARN_RATIO * 100}%` }} />
+                </span>
+                <span className={`g-val ${liveTone}-t`} style={liveRatio >= 1 ? { fontWeight: 700, color: '#c62828' } : undefined}>
+                  {liveReading} / {liveLimit} ({Math.round(liveRatio * 100)}%{liveRatio >= 1 ? ' \u2014 OVER LIMIT' : ''})
+                </span>
+              </>
+            ) : (
+              <span className="g-val">{liveReading} (no safe limit recorded)</span>
+            )}
+          </li>
+        )}
       </ul>
       <p className="muted small">Marker at 90% of the safe limit.</p>
     </div>
@@ -147,12 +200,13 @@ interface PanelProps {
 
 export function TelemetryPanel({ state, highlightKey }: PanelProps) {
   const heartbeats = state.preset.heartbeats.slice(-6);
+  const live = liveToday(state);
   return (
     <section className="panel" aria-labelledby="hb-h">
       <div className="panel-head"><h2 id="hb-h">Recent Heartbeats</h2></div>
       <div className="charts">
-        <LatenessChart heartbeats={heartbeats} highlightKey={highlightKey} />
-        <SensorBars heartbeats={heartbeats} highlightKey={highlightKey} />
+        <LatenessChart heartbeats={heartbeats} highlightKey={highlightKey} live={live} />
+        <SensorBars heartbeats={heartbeats} highlightKey={highlightKey} live={live} />
       </div>
       <HeartbeatTable heartbeats={heartbeats} highlightKey={highlightKey} />
     </section>

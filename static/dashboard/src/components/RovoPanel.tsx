@@ -25,7 +25,7 @@ export function RovoPanel({ batchName, shiftId, onCopied }: Props) {
   };
 
   const launch = async () => {
-    if (await openRovoAgent(prompt)) {
+    if (await openRovoAgent()) {
       setFallback(null);
       return;
     }
@@ -42,13 +42,13 @@ export function RovoPanel({ batchName, shiftId, onCopied }: Props) {
   return (
     <section className="panel" aria-labelledby="rovo-h">
       <div className="panel-head"><h2 id="rovo-h">Ask SafeRange (Rovo)</h2></div>
-      <ol className="rovo-steps">
-        <li>Click <strong>Ask Rovo</strong> (top-right), then switch to <strong>SafeRange Shift Reporter</strong>.</li>
-        <li>Paste this prompt:</li>
-      </ol>
+      <p>
+        Click <strong>Open SafeRange in Rovo</strong> to chat freely with <strong>SafeRange Shift Reporter</strong>. The chat opens empty, so type any question you like.
+      </p>
+      <button className="btn-primary" onClick={() => void launch()}>Open SafeRange in Rovo</button>
+      <p className="muted small">Optional suggested question: use <strong>Copy Prompt</strong> beside it, then paste it into the Rovo chat.</p>
       <div className="prompt-row">
         <input ref={field} readOnly value={prompt} aria-label="Rovo prompt" onFocus={(e) => e.currentTarget.select()} />
-        <button className="btn-primary" onClick={() => void launch()}>Ask SafeRange in Rovo</button>
         <button className="btn-secondary" onClick={() => void copy()}>Copy Prompt</button>
       </div>
       {fallback !== null && <p className="rovo-fallback" role="status">{fallback}</p>}

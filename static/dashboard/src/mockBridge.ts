@@ -13,6 +13,7 @@ import {
   checkWorkflowGate,
   getDashboardState,
   injectSimulatedEvent,
+  loadCleanBaseline,
   loadDemoPreset,
   logStepCheck,
   requestWaiver,
@@ -142,6 +143,8 @@ function handle(deps: HandlerDeps, name: ResolverName, payload: unknown): Promis
       return runReadinessCheck(deps, payload);
     case 'loadDemoPreset':
       return loadDemoPreset(deps, payload);
+    case 'loadCleanBaseline':
+      return loadCleanBaseline(deps, payload);
     case 'logStepCheck':
       return logStepCheck(deps, payload);
     case 'injectSimulatedEvent':
