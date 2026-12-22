@@ -274,7 +274,26 @@ describe('dashboard (mock mode)', () => {
     expect(link).toHaveAttribute('rel', expect.stringContaining('noreferrer'));
   });
 
-  it('copies the Rovo prompt with the active shift name and id', async () => {
+  it('publishes the SOP to Confluence and turns the demo SOP link into a real one-click page link', async () => {
+    const user = userEvent.setup();
+    const calls = spyBridge();
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    render(<App />);
+    await ready();
+    const sopRow = () => within(screen.getByText('Confluence SOP').parentElement as HTMLElement);
+    expect(sopRow().getByText('(demo preview)')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Publish SOP to Confluence' }));
+    await waitFor(() => expect(calls).toContain('syncSopToConfluence'));
+    await waitFor(() => expect(sopRow().queryByText('(demo preview)')).not.toBeInTheDocument());
+    expect(await screen.findByText('SOP published to Confluence')).toBeInTheDocument();
+    const link = sopRow().getByRole('link');
+    expect(isDemoUrl(link.getAttribute('href') ?? '')).toBe(false);
+    expect(link.getAttribute('href')).toMatch(/^https:\/\/.+\/wiki\//);
+    expect(link).toHaveAttribute('target', '_blank');
+    await user.click(link);
+    expect(open).toHaveBeenCalledWith(link.getAttribute('href'), '_blank', 'noopener,noreferrer');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });  it('copies the Rovo prompt with the active shift name and id', async () => {
     const user = userEvent.setup();
     render(<App />);
     await ready();

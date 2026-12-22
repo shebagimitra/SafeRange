@@ -29,7 +29,7 @@ import {
   type HandlerDeps,
   type StorageKey,
 } from '../../../src/shared/atlassian-clients';
-import type { CurrentActor, ResolverMap, ResolverName } from './types';
+import type { CurrentActor, ResolverMap, ResolverName, SopSyncResult } from './types';
 
 /** Fixed demo clock: the seeds' evaluationDate, so calibration and deadlines behave the same on every run. */
 const MOCK_NOW_ISO = '2026-12-21T09:00:00Z';
@@ -116,6 +116,21 @@ function withActor(payload: unknown, live: Record<string, unknown>): unknown {
   const { actorMode, ...rest } = payload as Record<string, unknown>;
   return actorMode === 'LIVE_JIRA' ? { ...rest, ...live } : rest;
 }
+/** Mirrors the live syncSopToConfluence resolver: the active SOP gets a (mock) Confluence page and its CONFLUENCE_SOP link in storage points at it. */
+async function syncSop(deps: HandlerDeps): Promise<SopSyncResult> {
+  const { preset } = await getDashboardState(deps);
+  const { sop } = preset;
+  const assetId = preset.activeShift.assetId;
+  const title = `${sop.sopId} - ${sop.title} (${sop.latestApprovedVersion})`;
+  const url = `https://saferange-mock.atlassian.net/wiki/spaces/SAFERANGE/pages/mock-sop-${sop.sopId}`;
+  const links = ((await deps.storage.get(twgFallbackKey(assetId))) as TwgLink[] | undefined) ?? [];
+  const isSop = (link: TwgLink): boolean => link.targetType === 'CONFLUENCE_SOP' && link.targetId === sop.sopId;
+  const next = links.some(isSop)
+    ? links.map((link) => (isSop(link) ? { ...link, url } : link))
+    : [...links, { sourceAssetId: assetId, targetType: 'CONFLUENCE_SOP' as const, targetId: sop.sopId, title, url }];
+  await deps.storage.set(twgFallbackKey(assetId), next);
+  return { pageId: `mock-sop-${sop.sopId}`, url, title };
+}
 function handle(deps: HandlerDeps, name: ResolverName, payload: unknown): Promise<unknown> {
   switch (name) {
     case 'getDashboardState':
@@ -138,5 +153,7 @@ function handle(deps: HandlerDeps, name: ResolverName, payload: unknown): Promis
       return approveWaiver(deps, withActor(payload, { approverId: MOCK_JIRA_ACTOR.accountId, approverRoles: ['SAFETY_OFFICER'] }));
     case 'checkWorkflowGate':
       return checkWorkflowGate(deps, payload);
+    case 'syncSopToConfluence':
+      return syncSop(deps);
   }
 }

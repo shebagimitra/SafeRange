@@ -10,6 +10,7 @@ import Resolver from '@forge/resolver';
 import {
   createHandlerDeps,
   runWorkflowValidator,
+  syncActiveSopToConfluence,
   withActiveDefaults,
   type ValidatorResponse,
 } from './forge/runtime';
@@ -134,6 +135,7 @@ resolver.define('approveWaiver', async ({ payload }: ResolverRequest) =>
     await applyActorMode(payload, (actor) => ({ approverId: actor.accountId, approverRoles: actor.isSafetyOfficer ? ['SAFETY_OFFICER'] : [] })),
   ),
 );
+resolver.define('syncSopToConfluence', () => syncActiveSopToConfluence(createHandlerDeps()));
 resolver.define('checkWorkflowGate', ({ payload }: ResolverRequest) => checkWorkflowGate(createHandlerDeps(), payload));
 
 /** Dashboard resolver entrypoint (manifest function `resolver`). */

@@ -1,14 +1,16 @@
 /**
- * PURPOSE: Publish the C6 Daily Safety Report to Confluence as a versioned, auditable page (create or update the same-day page).
- * INPUT: a DailySafetyReport (assetId, dateIso, Markdown from C6) and the app's Confluence access via asApp().requestConfluence.
- * OUTPUT: Confluence Storage Format XHTML, and { pageId, url } of the published page.
- * CALLED BY: src/forge/runtime.ts (publishDailyReport client) and tests/handlers/forge-clients.test.ts.
+ * PURPOSE: Publish the C6 Daily Safety Report and the SOP metadata page to Confluence as versioned, auditable pages (create or update), and look up a live SOP page.
+ * INPUT: a DailySafetyReport (assetId, dateIso, Markdown from C6) or SopMetadata, and the app's Confluence access via asApp().requestConfluence.
+ * OUTPUT: Confluence Storage Format XHTML, { pageId, url } of the published page, and { sopId, title, versionNumber, url } of a found SOP page.
+ * CALLED BY: src/forge/runtime.ts (publishDailyReport client, SOP/TWG lookups, SOP sync) and tests/handlers/forge-clients.test.ts.
  * CALLS: @forge/api, zod, src/shared/errors.ts. No safety math; the report text is rendered from Forge Storage data upstream.
  * IF IT BREAKS CHECK: tests/handlers/forge-clients.test.ts and the Confluence scopes in manifest.yml.
  */
 import { asApp, route } from '@forge/api';
 import { z } from 'zod';
+import type { SopMetadata } from '../contracts/sop';
 import { SafeRangeError } from '../shared/errors';
+import { createLogger } from '../shared/logger';
 
 /** Daily Safety Report from C6 plus the asset and date it covers. */
 export interface DailySafetyReport {
@@ -18,6 +20,7 @@ export interface DailySafetyReport {
 }
 
 const TARGET_SPACE_KEY = 'SAFERANGE';
+const logger = createLogger('C8');
 
 const SpacesSchema = z.object({
   results: z.array(z.object({ id: z.string().min(1), key: z.string(), type: z.string() })),
@@ -30,8 +33,8 @@ const PublishedPageSchema = z.object({
   _links: z.object({ base: z.string(), webui: z.string() }),
 });
 
-function publishFailed(message: string, cause?: unknown): SafeRangeError {
-  return new SafeRangeError('C8', 'publish-report', 'CONFLUENCE_PUBLISH_FAILED', message, cause === undefined ? {} : { cause });
+function publishFailed(message: string, cause?: unknown, step = 'publish-report'): SafeRangeError {
+  return new SafeRangeError('C8', step, 'CONFLUENCE_PUBLISH_FAILED', message, cause === undefined ? {} : { cause });
 }
 
 function escapeXml(text: string): string {
@@ -202,25 +205,82 @@ export function renderDailyReportStorage(report: DailySafetyReport): string {
   const notes = markdownToConfluenceStorage(rest.join('\n'));
   return [banner, summary, shifts, notes === '' ? '' : `<h2>Report Notes</h2>\n${notes}`].filter((part) => part !== '').join('\n');
 }
-async function requestJson<T>(step: string, schema: z.ZodType<T>, call: () => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>): Promise<T> {
+async function requestJson<T>(
+  step: string,
+  schema: z.ZodType<T>,
+  call: () => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>,
+  failStep = 'publish-report',
+): Promise<T> {
   let body: unknown;
   try {
     const response = await call();
     if (!response.ok) {
-      throw publishFailed(`${step} returned HTTP ${response.status}`);
+      throw publishFailed(`${step} returned HTTP ${response.status}`, undefined, failStep);
     }
     body = await response.json();
   } catch (error) {
     if (error instanceof SafeRangeError) throw error;
-    throw publishFailed(`${step} request failed: ${error instanceof Error ? error.message : String(error)}`, error);
+    throw publishFailed(`${step} request failed: ${error instanceof Error ? error.message : String(error)}`, error, failStep);
   }
   const parsed = schema.safeParse(body);
   if (!parsed.success) {
-    throw publishFailed(`${step} response is malformed: ${z.prettifyError(parsed.error)}`, parsed.error);
+    throw publishFailed(`${step} response is malformed: ${z.prettifyError(parsed.error)}`, parsed.error, failStep);
   }
   return parsed.data;
 }
 
+type SpaceRef = z.infer<typeof SpacesSchema>['results'][number];
+const GET_JSON = { headers: { Accept: 'application/json' } };
+const JSON_HEADERS = { Accept: 'application/json', 'Content-Type': 'application/json; charset=utf-8' };
+/** Space choice: key SAFERANGE, else the first global space, else the first space; undefined when there are none. */
+async function findTargetSpace(failStep: string): Promise<SpaceRef | undefined> {
+  const spaces = await requestJson('list spaces', SpacesSchema, () => asApp().requestConfluence(route`/wiki/api/v2/spaces?status=current&limit=25`, GET_JSON), failStep);
+  return spaces.results.find((s) => s.key === TARGET_SPACE_KEY) ?? spaces.results.find((s) => s.type === 'global') ?? spaces.results[0];
+}
+/** Create the page, or update `existing` to version + 1; returns { pageId, url } with an https link built from _links.base + _links.webui. */
+async function upsertPage(
+  spaceId: string,
+  title: string,
+  xhtml: string,
+  existing: { id: string; version: { number: number } } | undefined,
+  failStep: string,
+): Promise<{ pageId: string; url: string }> {
+  const published =
+    existing === undefined
+      ? await requestJson(
+          'create page',
+          PublishedPageSchema,
+          () =>
+            asApp().requestConfluence(route`/wiki/api/v2/pages`, {
+              method: 'POST',
+              headers: JSON_HEADERS,
+              body: JSON.stringify({ spaceId, status: 'current', title, body: { representation: 'storage', value: xhtml } }),
+            }),
+          failStep,
+        )
+      : await requestJson(
+          'update page',
+          PublishedPageSchema,
+          () =>
+            asApp().requestConfluence(route`/wiki/api/v2/pages/${existing.id}`, {
+              method: 'PUT',
+              headers: JSON_HEADERS,
+              body: JSON.stringify({
+                id: existing.id,
+                status: 'current',
+                title,
+                version: { number: existing.version.number + 1 },
+                body: { representation: 'storage', value: xhtml },
+              }),
+            }),
+          failStep,
+        );
+  const url = `${published._links.base}${published._links.webui}`;
+  if (!url.startsWith('https://') || published._links.webui === '') {
+    throw publishFailed(`Confluence response has no https page link (got "${url}")`, undefined, failStep);
+  }
+  return { pageId: published.id, url };
+}
 /**
  * Publish (create, or update the same-day page of) the Daily Safety Report to Confluence using the app identity.
  * Space choice: key SAFERANGE, else the first global space, else the first space.
@@ -229,45 +289,117 @@ async function requestJson<T>(step: string, schema: z.ZodType<T>, call: () => Pr
  * FAILS-WITH: SafeRangeError('C8', 'publish-report', 'CONFLUENCE_PUBLISH_FAILED') on no spaces, non-2xx, malformed response, or a missing/non-https link.
  */
 export async function publishDailyReportToConfluence(report: DailySafetyReport): Promise<{ pageId: string; url: string }> {
-  const spaces = await requestJson('list spaces', SpacesSchema, () =>
-    asApp().requestConfluence(route`/wiki/api/v2/spaces?status=current&limit=25`, { headers: { Accept: 'application/json' } }),
-  );
-  const space = spaces.results.find((s) => s.key === TARGET_SPACE_KEY) ?? spaces.results.find((s) => s.type === 'global') ?? spaces.results[0];
+  const space = await findTargetSpace('publish-report');
   if (space === undefined) {
     throw publishFailed('no Confluence space is available to publish the Daily Report');
   }
   const title = `SafeRange Daily Report - ${report.assetId} (${report.dateIso})`;
   const xhtml = renderDailyReportStorage(report);
   const found = await requestJson('find existing page', PagesSchema, () =>
-    asApp().requestConfluence(route`/wiki/api/v2/spaces/${space.id}/pages?title=${title}&limit=5`, { headers: { Accept: 'application/json' } }),
+    asApp().requestConfluence(route`/wiki/api/v2/spaces/${space.id}/pages?title=${title}&limit=5`, GET_JSON),
   );
   const existing = found.results.find((page) => page.title === title);
-  const jsonHeaders = { Accept: 'application/json', 'Content-Type': 'application/json; charset=utf-8' };
-  const published =
-    existing === undefined
-      ? await requestJson('create page', PublishedPageSchema, () =>
-          asApp().requestConfluence(route`/wiki/api/v2/pages`, {
-            method: 'POST',
-            headers: jsonHeaders,
-            body: JSON.stringify({ spaceId: space.id, status: 'current', title, body: { representation: 'storage', value: xhtml } }),
-          }),
-        )
-      : await requestJson('update page', PublishedPageSchema, () =>
-          asApp().requestConfluence(route`/wiki/api/v2/pages/${existing.id}`, {
-            method: 'PUT',
-            headers: jsonHeaders,
-            body: JSON.stringify({
-              id: existing.id,
-              status: 'current',
-              title,
-              version: { number: existing.version.number + 1 },
-              body: { representation: 'storage', value: xhtml },
-            }),
-          }),
-        );
-  const url = `${published._links.base}${published._links.webui}`;
-  if (!url.startsWith('https://') || published._links.webui === '') {
-    throw publishFailed(`Confluence response has no https page link (got "${url}")`);
+  return upsertPage(space.id, title, xhtml, existing, 'publish-report');
+}
+const SopPagesSchema = z.object({
+  results: z.array(z.object({ id: z.string().min(1), title: z.string(), version: z.object({ number: z.number().int().positive() }), _links: z.object({ webui: z.string() }) })),
+  _links: z.object({ base: z.string() }),
+});
+/** A SOP page title is "<sopId>" or "<sopId> - ...". */
+const isSopTitle = (title: string, sopId: string): boolean => title === sopId || title.startsWith(`${sopId} -`);
+/** GET a Confluence JSON resource for a lookup: a transport error is wrapped and rethrown; non-2xx or a malformed body logs a WARN and yields null. */
+async function lookupJson<T>(step: string, schema: z.ZodType<T>, sopId: string, call: () => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>): Promise<T | null> {
+  let status: number;
+  let ok: boolean;
+  let body: unknown;
+  try {
+    const response = await call();
+    ({ status, ok } = response);
+    body = ok ? await response.json() : undefined;
+  } catch (error) {
+    throw publishFailed(`${step} request failed: ${error instanceof Error ? error.message : String(error)}`, error, 'lookup-sop');
   }
-  return { pageId: published.id, url };
+  if (!ok) {
+    logger.warn('lookup-sop', `${step} returned a non-2xx status; using Forge Storage fallback`, { sopId, status });
+    return null;
+  }
+  const parsed = schema.safeParse(body);
+  if (!parsed.success) {
+    logger.warn('lookup-sop', `${step} response is malformed; using Forge Storage fallback`, { sopId });
+    return null;
+  }
+  return parsed.data;
+}
+/**
+ * Look up the live Confluence page of a SOP (first current page of the target space whose title is the sopId or starts with "<sopId> -").
+ * Space choice: key SAFERANGE, else the first global space, else the first space.
+ * IN: sopId: string.
+ * OUT: { sopId, title, versionNumber, url } with an https url from _links.base + _links.webui, or null (with a WARN log) when there is no such page, no space, a non-2xx status, or a malformed body, so callers use the Forge Storage fallback.
+ * FAILS-WITH: SafeRangeError('C8', 'lookup-sop', 'CONFLUENCE_PUBLISH_FAILED') on a transport error.
+ */
+export async function fetchConfluenceSop(sopId: string): Promise<{ sopId: string; title: string; versionNumber: number; url: string } | null> {
+  const spaces = await lookupJson('list spaces', SpacesSchema, sopId, () => asApp().requestConfluence(route`/wiki/api/v2/spaces?status=current&limit=25`, GET_JSON));
+  const space = spaces?.results.find((s) => s.key === TARGET_SPACE_KEY) ?? spaces?.results.find((s) => s.type === 'global') ?? spaces?.results[0];
+  if (space === undefined) {
+    logger.warn('lookup-sop', 'no Confluence space is available; using Forge Storage fallback', { sopId });
+    return null;
+  }
+  const pages = await lookupJson('list SOP pages', SopPagesSchema, sopId, () => asApp().requestConfluence(route`/wiki/api/v2/spaces/${space.id}/pages?status=current&limit=50`, GET_JSON));
+  const page = pages?.results.find((candidate) => isSopTitle(candidate.title, sopId));
+  if (pages === null || page === undefined) {
+    logger.warn('lookup-sop', 'no Confluence page found for this SOP; using Forge Storage fallback', { sopId });
+    return null;
+  }
+  const url = `${pages._links.base}${page._links.webui}`;
+  if (!url.startsWith('https://') || page._links.webui === '') {
+    logger.warn('lookup-sop', 'SOP page has no https link; using Forge Storage fallback', { sopId });
+    return null;
+  }
+  return { sopId, title: page.title, versionNumber: page.version.number, url };
+}const SOP_GOVERNANCE_NOTICE =
+  'This page is a versioned and auditable copy of the SOP metadata held in SafeRange. A human supervisor makes every final decision.';
+/** Pure ASCII, single-line page title: accents are folded, other non-ASCII characters become "?". */
+function asciiTitle(text: string): string {
+  return text
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\x20-\x7e]/g, (char) => (/\s/.test(char) ? ' ' : '?'))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+function stepList(stepIds: readonly string[]): string {
+  return stepIds.length === 0 ? '<p>None</p>' : `<ul>${stepIds.map((id) => `<li>${escapeXml(id)}</li>`).join('')}</ul>`;
+}
+/**
+ * Render SOP metadata as Confluence Storage Format: governance notice, summary table (SOP ID, Latest Approved Version), Required Steps and Changed Steps lists.
+ * All dynamic text is XML-escaped (& < > " ').
+ * IN: sop: SopMetadata.
+ * OUT: well-formed Storage Format XHTML string.
+ * FAILS-WITH: never throws.
+ */
+export function renderSopStorage(sop: SopMetadata): string {
+  return [
+    `<ac:structured-macro ac:name="info"><ac:parameter ac:name="title">SOP governance</ac:parameter><ac:rich-text-body><p>${escapeXml(SOP_GOVERNANCE_NOTICE)}</p></ac:rich-text-body></ac:structured-macro>`,
+    `<h2>SOP Summary</h2><table><tbody><tr><th>SOP ID</th><td>${escapeXml(sop.sopId)}</td></tr><tr><th>Title</th><td>${escapeXml(sop.title)}</td></tr><tr><th>Latest Approved Version</th><td>${escapeXml(sop.latestApprovedVersion)}</td></tr></tbody></table>`,
+    `<h2>Required Steps</h2>${stepList(sop.requiredStepIds)}`,
+    `<h2>Changed Steps</h2>${stepList(sop.changedStepIds)}`,
+  ].join('\n');
+}
+/**
+ * Create or update the Confluence page of a SOP (one page per SOP: an existing page whose title is the sopId or starts with "<sopId> -" is updated, including its title).
+ * Title: "<sopId> - <title> (<latestApprovedVersion>)" in pure ASCII. Space choice as for the Daily Report.
+ * IN: sop: SopMetadata.
+ * OUT: { pageId, url, title }.
+ * FAILS-WITH: SafeRangeError('C8', 'publish-sop', 'CONFLUENCE_PUBLISH_FAILED') on no spaces, non-2xx, malformed response, or a missing/non-https link.
+ */
+export async function publishSopPageToConfluence(sop: SopMetadata): Promise<{ pageId: string; url: string; title: string }> {
+  const space = await findTargetSpace('publish-sop');
+  if (space === undefined) {
+    throw publishFailed('no Confluence space is available to publish the SOP page', undefined, 'publish-sop');
+  }
+  const title = asciiTitle(`${sop.sopId} - ${sop.title} (${sop.latestApprovedVersion})`);
+  const pages = await requestJson('find existing SOP page', PagesSchema, () => asApp().requestConfluence(route`/wiki/api/v2/spaces/${space.id}/pages?status=current&limit=50`, GET_JSON), 'publish-sop');
+  const existing = pages.results.find((page) => isSopTitle(page.title, sop.sopId));
+  const { pageId, url } = await upsertPage(space.id, title, renderSopStorage(sop), existing, 'publish-sop');
+  return { pageId, url, title };
 }

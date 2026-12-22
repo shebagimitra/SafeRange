@@ -19,8 +19,9 @@ vi.mock('@forge/api', () => ({
     strings.reduce((acc, part, i) => acc + part + (i < values.length ? encodeURIComponent(String(values[i])) : ''), ''),
   asUser: () => ({ requestJira: vi.fn() }),
   asApp: () => ({
+    requestJira: vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ issues: [] }) })),
     requestConfluence: vi.fn(async (url: string) => {
-      const body = url.includes('/pages?title=')
+      const body = url.includes('/pages?title=') || url.includes('/pages?status=current')
         ? { results: [] }
         : url.startsWith('/wiki/api/v2/spaces')
           ? { results: [{ id: '12', key: 'SAFERANGE', type: 'global' }] }
@@ -57,6 +58,7 @@ const RESOLVER_NAMES = [
   'logStepCheck',
   'requestWaiver',
   'runReadinessCheck',
+  'syncSopToConfluence',
   'triggerHeartbeatAudit',
 ];
 
@@ -78,7 +80,7 @@ beforeEach(() => {
 });
 
 describe('resolver registration', () => {
-  it('registers all nine dashboard resolver functions and no others', async () => {
+  it('registers all eleven dashboard resolver functions and no others', async () => {
     await seedActivePreset();
     const settled = await Promise.allSettled(RESOLVER_NAMES.map((name) => definition(name)({ payload: {} })));
     for (const outcome of settled) {
@@ -121,6 +123,19 @@ describe('resolver registration', () => {
   });
 });
 
+describe('syncSopToConfluence resolver', () => {
+  it('publishes the active SOP and stores the live page URL on the asset CONFLUENCE_SOP link', async () => {
+    await seedActivePreset();
+    const result = (await definition('syncSopToConfluence')({})) as { pageId: string; url: string; title: string };
+    expect(result).toMatchObject({ pageId: 'page-1', url: 'https://acme.atlassian.net/wiki/spaces/SAFERANGE/pages/1' });
+    expect(result.title.startsWith(`${preset.activeShift.sopId} - `)).toBe(true);
+    const links = store.get(`twg:${ASSET_ID}`) as { targetType: string; url: string }[];
+    expect(links.find((link) => link.targetType === 'CONFLUENCE_SOP')?.url).toBe(result.url);
+  });
+  it('fails with PRESET_NOT_FOUND when no preset is active', async () => {
+    await expect(definition('syncSopToConfluence')({})).rejects.toMatchObject({ code: 'PRESET_NOT_FOUND' });
+  });
+});
 describe('storage adapter', () => {
   it('keeps an absent KVS key as undefined (the C8 absent marker) and passes stored values through', async () => {
     const { storage } = createHandlerDeps();

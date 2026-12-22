@@ -14,10 +14,12 @@ const TYPE_LABEL: Record<TwgLink['targetType'], string> = {
 interface ListProps {
   links: TwgLink[];
   onInspect: (link: TwgLink) => void;
+  busy: boolean;
+  onPublishSop: () => void;
 }
 
 /** Linked evidence. Demo placeholder URLs open the in-app inspector; real https URLs open in a new tab. */
-export function TwgLinkList({ links, onInspect }: ListProps) {
+export function TwgLinkList({ links, onInspect, busy, onPublishSop }: ListProps) {
   return (
     <section className="panel" aria-labelledby="twg-h">
       <div className="panel-head"><h2 id="twg-h">Linked Evidence</h2></div>
@@ -59,6 +61,7 @@ export function TwgLinkList({ links, onInspect }: ListProps) {
           );
         })}
       </ul>
+      <button className="btn-secondary" disabled={busy} onClick={onPublishSop}>Publish SOP to Confluence</button>
     </section>
   );
 }

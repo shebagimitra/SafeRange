@@ -59,6 +59,12 @@ export interface ApproveWaiverPayload {
   durationMinutes: number;
   actorMode?: ActorMode;
 }
+/** Response of the syncSopToConfluence resolver: the published (created or updated) SOP page. */
+export interface SopSyncResult {
+  pageId: string;
+  url: string;
+  title: string;
+}
 /** Resolver names and their request/response shapes. VERIFY against C8 (Blueprint 6.3). */
 export interface ResolverMap {
   getDashboardState: { req: undefined; res: DashboardState };
@@ -71,5 +77,6 @@ export interface ResolverMap {
   requestWaiver: { req: RequestWaiverPayload; res: WaiverRecord };
   approveWaiver: { req: ApproveWaiverPayload; res: WaiverRecord };
   checkWorkflowGate: { req: { shiftId: string }; res: ValidationDecision };
+  syncSopToConfluence: { req: undefined; res: SopSyncResult };
 }
 export type ResolverName = keyof ResolverMap;

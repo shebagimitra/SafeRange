@@ -196,6 +196,14 @@ export function App() {
       await refreshReadiness(updated.shiftId, updated.assetId);
     });
 
+  const publishSop = () =>
+    run(async () => {
+      if (!shift) return;
+      const published = await invoke('syncSopToConfluence');
+      addLog(`SOP published to Confluence: ${published.title}`);
+      await refreshReadiness(shift.shiftId, shift.assetId);
+      setToast({ kind: 'ok', title: 'SOP published to Confluence', text: `${published.title}. The Linked Evidence SOP link now opens the Confluence page.` });
+    });
   const closeInspector = useCallback(() => setInspected(null), []);
   const links = report?.twgLinks ?? state?.preset.twgLinks ?? [];
 
@@ -237,7 +245,7 @@ export function App() {
           <>
             <div className="grid-main">
               <SwissCheese report={report} />
-              <TwgLinkList links={links} onInspect={setInspected} />
+              <TwgLinkList links={links} onInspect={setInspected} busy={busy} onPublishSop={() => void publishSop()} />
             </div>
             <TelemetryPanel state={state} highlightKey={highlight} />
             <div className="grid-two">

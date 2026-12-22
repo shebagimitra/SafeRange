@@ -20,12 +20,20 @@ vi.mock('@forge/api', () => ({
   route: (strings: TemplateStringsArray, ...values: unknown[]) =>
     strings.reduce((acc, part, i) => acc + part + (i < values.length ? encodeURIComponent(String(values[i])) : ''), ''),
   asUser: () => ({ requestJira: mocks.requestJira }),
-  asApp: () => ({ requestConfluence: mocks.requestConfluence }),
+  asApp: () => ({ requestJira: mocks.requestJira, requestConfluence: mocks.requestConfluence }),
 }));
 
 import { handler } from '../../src/index';
-import { markdownToConfluenceStorage, publishDailyReportToConfluence, renderDailyReportStorage } from '../../src/forge/confluenceClient';
-import { fetchCurrentJiraActor } from '../../src/forge/jiraClient';
+import {
+  fetchConfluenceSop,
+  markdownToConfluenceStorage,
+  publishDailyReportToConfluence,
+  publishSopPageToConfluence,
+  renderDailyReportStorage,
+  renderSopStorage,
+} from '../../src/forge/confluenceClient';
+import { fetchCurrentJiraActor, fetchOpenMaintenanceIssues } from '../../src/forge/jiraClient';
+import { createAtlassianClients, syncActiveSopToConfluence, createHandlerDeps } from '../../src/forge/runtime';
 
 const reply = (body: unknown, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 const REPORT = { assetId: 'CHEM-SKID-01', dateIso: '2026-12-21', markdown: '## Title\n\n- item' };
@@ -278,5 +286,245 @@ describe('LIVE_JIRA actor mode in src/index.ts', () => {
       invoke('approveWaiver', { shiftId, waiverId, approverId: 'safety-officer-1', approverRoles: ['SAFETY_OFFICER'], durationMinutes: 15, actorMode: 'DEMO_ACTOR' }),
     ).resolves.toMatchObject({ status: 'APPROVED', approvedBy: 'safety-officer-1' });
     expect(mocks.requestJira).not.toHaveBeenCalled();
+  });
+});
+const ISSUE = { key: 'MNT-7', self: 'https://acme.atlassian.net/rest/api/3/issue/10007', fields: { summary: 'Replace pump seal' } };
+const SOP = { sopId: 'CHEM-SOP-01', title: 'Distillation Startup', latestApprovedVersion: 'v2.1', requiredStepIds: ['C1', 'C2'], changedStepIds: ['C2'] };
+
+describe('fetchOpenMaintenanceIssues', () => {
+  it('queries open issues for the asset and builds https browse URLs from the issue self origin', async () => {
+    mocks.requestJira.mockResolvedValue(reply({ issues: [ISSUE] }));
+    await expect(fetchOpenMaintenanceIssues('CHEM-SKID-01')).resolves.toEqual([
+      { key: 'MNT-7', summary: 'Replace pump seal', url: 'https://acme.atlassian.net/browse/MNT-7' },
+    ]);
+    const [url] = mocks.requestJira.mock.calls[0] as [string];
+    expect(url.startsWith('/rest/api/3/search/jql?jql=')).toBe(true);
+    expect(decodeURIComponent(url)).toContain('statusCategory != Done AND text ~ "CHEM-SKID-01"');
+    expect(url).toContain('fields=summary,status');
+    expect(url).toContain('maxResults=10');
+  });
+  it.each(['X" OR project is not EMPTY OR text ~ "', 'A B', 'A\\B', '', 'a;b', "a'b", 'a\nb'])('rejects the unsafe asset id %j before calling Jira', async (assetId) => {
+    await expect(fetchOpenMaintenanceIssues(assetId)).rejects.toMatchObject({ code: 'JIRA_INVALID_ASSET_ID' });
+    expect(mocks.requestJira).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['no matching issues', reply({ issues: [] })],
+    ['HTTP 403', reply({}, 403)],
+    ['HTTP 404', reply({}, 404)],
+    ['HTTP 500', reply({}, 500)],
+    ['a malformed body', reply({ nope: true })],
+  ])('logs a WARN and returns [] on %s', async (_label, response) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    mocks.requestJira.mockResolvedValue(response);
+    await expect(fetchOpenMaintenanceIssues('CHEM-SKID-01')).resolves.toEqual([]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toMatch(/"level":"warn".*"component":"C8"/);
+    warn.mockRestore();
+  });
+  it('throws JIRA_SEARCH_FAILED when the request itself fails', async () => {
+    mocks.requestJira.mockRejectedValue(new Error('network down'));
+    await expect(fetchOpenMaintenanceIssues('CHEM-SKID-01')).rejects.toMatchObject({ code: 'JIRA_SEARCH_FAILED' });
+  });
+});
+
+const SOP_PAGES = {
+  results: [
+    { id: '5', title: 'CHEM-SOP-010 - Other', version: { number: 1 }, _links: { webui: '/spaces/SAFERANGE/pages/5/Other' } },
+    { id: '6', title: 'CHEM-SOP-01 - Distillation Startup (v2.0)', version: { number: 3 }, _links: { webui: '/spaces/SAFERANGE/pages/6/SOP' } },
+  ],
+  _links: { base: 'https://acme.atlassian.net/wiki' },
+};
+
+describe('fetchConfluenceSop', () => {
+  it('finds the SOP page by "<sopId> -" title prefix in the SAFERANGE space', async () => {
+    mocks.requestConfluence.mockResolvedValueOnce(reply(SPACES)).mockResolvedValueOnce(reply(SOP_PAGES));
+    await expect(fetchConfluenceSop('CHEM-SOP-01')).resolves.toEqual({
+      sopId: 'CHEM-SOP-01',
+      title: 'CHEM-SOP-01 - Distillation Startup (v2.0)',
+      versionNumber: 3,
+      url: 'https://acme.atlassian.net/wiki/spaces/SAFERANGE/pages/6/SOP',
+    });
+    expect(mocks.requestConfluence.mock.calls[1]?.[0]).toBe('/wiki/api/v2/spaces/12/pages?status=current&limit=50');
+  });
+  it('matches a page titled exactly the sopId', async () => {
+    const pages = { ...SOP_PAGES, results: [{ id: '9', title: 'CHEM-SOP-01', version: { number: 2 }, _links: { webui: '/p/9' } }] };
+    mocks.requestConfluence.mockResolvedValueOnce(reply(SPACES)).mockResolvedValueOnce(reply(pages));
+    await expect(fetchConfluenceSop('CHEM-SOP-01')).resolves.toMatchObject({ versionNumber: 2, url: 'https://acme.atlassian.net/wiki/p/9' });
+  });
+  it('throws on a transport error instead of swallowing it', async () => {
+    mocks.requestConfluence.mockRejectedValue(new Error('network down'));
+    await expect(fetchConfluenceSop('CHEM-SOP-01')).rejects.toThrow(/lookup-sop.*network down/);
+  });
+  it('falls back to the first global space when SAFERANGE is absent', async () => {
+    mocks.requestConfluence.mockResolvedValueOnce(reply({ results: [SPACES.results[0], SPACES.results[1]] })).mockResolvedValueOnce(reply(SOP_PAGES));
+    await fetchConfluenceSop('CHEM-SOP-01');
+    expect(mocks.requestConfluence.mock.calls[1]?.[0]).toContain('/spaces/11/pages');
+  });
+  it('returns null (WARN) when no page matches, on HTTP errors, and on a non-https link', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    mocks.requestConfluence.mockResolvedValueOnce(reply(SPACES)).mockResolvedValueOnce(reply(SOP_PAGES));
+    await expect(fetchConfluenceSop('NOPE-01')).resolves.toBeNull();
+    mocks.requestConfluence.mockResolvedValueOnce(reply(SPACES)).mockResolvedValueOnce(reply({}, 403));
+    await expect(fetchConfluenceSop('CHEM-SOP-01')).resolves.toBeNull();
+    mocks.requestConfluence.mockResolvedValueOnce(reply({ results: [] }));
+    await expect(fetchConfluenceSop('CHEM-SOP-01')).resolves.toBeNull();
+    mocks.requestConfluence.mockResolvedValueOnce(reply(SPACES)).mockResolvedValueOnce(reply({ ...SOP_PAGES, _links: { base: 'http://acme' } }));
+    await expect(fetchConfluenceSop('CHEM-SOP-01')).resolves.toBeNull();
+    expect(warn).toHaveBeenCalledTimes(5);
+    warn.mockRestore();
+  });
+});
+
+describe('publishSopPageToConfluence', () => {
+  const created = { id: '77', _links: LINKS };
+  it('creates the page with an ASCII title and Storage Format body', async () => {
+    mocks.requestConfluence
+      .mockResolvedValueOnce(reply(SPACES))
+      .mockResolvedValueOnce(reply({ results: [] }))
+      .mockResolvedValueOnce(reply(created));
+    const result = await publishSopPageToConfluence({ ...SOP, title: 'D\u00e9marrage \u2603 <Unit> & "Co"' });
+    expect(result).toEqual({
+      pageId: '77',
+      url: 'https://acme.atlassian.net/wiki/spaces/SAFERANGE/pages/77/Report',
+      title: 'CHEM-SOP-01 - Demarrage ? <Unit> & "Co" (v2.1)',
+    });
+    expect(result.title).toMatch(/^[\x20-\x7e]+$/);
+    const [url, init] = mocks.requestConfluence.mock.calls[2] as [string, { method: string; body: string }];
+    expect(url).toBe('/wiki/api/v2/pages');
+    expect(init.method).toBe('POST');
+    const body = JSON.parse(init.body) as { spaceId: string; title: string; body: { representation: string; value: string } };
+    expect(body).toMatchObject({ spaceId: '12', title: result.title });
+    expect(body.body.representation).toBe('storage');
+    expect(body.body.value).toContain('&lt;Unit&gt; &amp; &quot;Co&quot;');
+    expect(body.body.value).not.toContain('<Unit>');
+  });
+  it('updates the existing SOP page with an incremented version and the new title', async () => {
+    mocks.requestConfluence
+      .mockResolvedValueOnce(reply(SPACES))
+      .mockResolvedValueOnce(reply({ results: [{ id: '6', title: 'CHEM-SOP-01 - Distillation Startup (v2.0)', version: { number: 3 } }] }))
+      .mockResolvedValueOnce(reply({ id: '6', _links: LINKS }));
+    const result = await publishSopPageToConfluence(SOP);
+    expect(result.pageId).toBe('6');
+    const [url, init] = mocks.requestConfluence.mock.calls[2] as [string, { method: string; body: string }];
+    expect(url).toBe('/wiki/api/v2/pages/6');
+    expect(init.method).toBe('PUT');
+    expect(JSON.parse(init.body)).toMatchObject({ id: '6', title: 'CHEM-SOP-01 - Distillation Startup (v2.1)', version: { number: 4 } });
+  });
+  it('throws CONFLUENCE_PUBLISH_FAILED (publish-sop) when there are no spaces or the call fails', async () => {
+    mocks.requestConfluence.mockResolvedValueOnce(reply({ results: [] }));
+    await expect(publishSopPageToConfluence(SOP)).rejects.toThrow(/publish-sop.*CONFLUENCE_PUBLISH_FAILED/);
+    mocks.requestConfluence.mockResolvedValueOnce(reply(SPACES)).mockResolvedValueOnce(reply({}, 403));
+    await expect(publishSopPageToConfluence(SOP)).rejects.toThrow(/CONFLUENCE_PUBLISH_FAILED.*HTTP 403/);
+  });
+  it('renders SOP id, version, required and changed steps, a governance notice, and escapes XML', () => {
+    const xhtml = renderSopStorage({ ...SOP, title: 'A & B', changedStepIds: [] });
+    expect(xhtml).toContain('<th>SOP ID</th><td>CHEM-SOP-01</td>');
+    expect(xhtml).toContain('<th>Latest Approved Version</th><td>v2.1</td>');
+    expect(xhtml).toContain('<h2>Required Steps</h2><ul><li>C1</li><li>C2</li></ul>');
+    expect(xhtml).toContain('<h2>Changed Steps</h2><p>None</p>');
+    expect(xhtml).toContain('A &amp; B');
+    expect(xhtml).toContain('versioned and auditable');
+    expect(xhtml).toContain('A human supervisor makes every final decision');
+    expect(xhtml).not.toMatch(/immutable|AI clearance/i);
+  });
+});
+
+describe('runtime live TWG / asset / SOP overlay', () => {
+  const ASSET = 'CHEM-SKID-01';
+  async function activate() {
+    await handler({ call: { functionKey: 'loadDemoPreset', payload: { presetId: 'chemical' } }, context: {} }, {});
+  }
+  const liveConfluence = () =>
+    mocks.requestConfluence.mockImplementation(async (url: string) =>
+      url.includes('limit=50') ? reply(SOP_PAGES) : reply(SPACES),
+    );
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  });
+
+  it('getTwgLinks combines live Jira issues and the live SOP page (demo links of other types are kept)', async () => {
+    await activate();
+    mocks.requestJira.mockResolvedValue(reply({ issues: [ISSUE] }));
+    liveConfluence();
+    const links = await createAtlassianClients().getTwgLinks(ASSET);
+    expect(links).toEqual(
+      expect.arrayContaining([
+        { sourceAssetId: ASSET, targetType: 'JIRA_ISSUE', targetId: 'MNT-7', title: 'Replace pump seal', url: 'https://acme.atlassian.net/browse/MNT-7' },
+        { sourceAssetId: ASSET, targetType: 'CONFLUENCE_SOP', targetId: 'CHEM-SOP-01', title: 'CHEM-SOP-01 - Distillation Startup (v2.0)', url: 'https://acme.atlassian.net/wiki/spaces/SAFERANGE/pages/6/SOP' },
+      ]),
+    );
+    expect(links?.filter((l) => l.targetType === 'CONFLUENCE_SOP')).toHaveLength(1);
+    expect(links?.filter((l) => l.targetType === 'JIRA_ISSUE').map((l) => l.targetId)).toEqual(['MNT-7']);
+  });
+  it('getTwgLinks returns null (KVS fallback) when nothing live is found or Jira/Confluence fail', async () => {
+    await activate();
+    mocks.requestJira.mockResolvedValue(reply({ issues: [] }));
+    mocks.requestConfluence.mockResolvedValue(reply({}, 403));
+    await expect(createAtlassianClients().getTwgLinks(ASSET)).resolves.toBeNull();
+  });
+  it('getTwgLinks looks up the SOP only for the active preset asset', async () => {
+    await activate();
+    mocks.requestJira.mockResolvedValue(reply({ issues: [] }));
+    liveConfluence();
+    await expect(createAtlassianClients().getTwgLinks('OTHER-ASSET')).resolves.toBeNull();
+    expect(mocks.requestConfluence).not.toHaveBeenCalled();
+  });
+  it('getAssetStatus overlays live issue keys and sets MAINTENANCE_OPEN only from OPERATIONAL', async () => {
+    await activate();
+    const stored = mocks.store.get(`asset:${ASSET}`) as { operationalState: string };
+    mocks.store.set(`asset:${ASSET}`, { ...stored, operationalState: 'OPERATIONAL' });
+    mocks.requestJira.mockResolvedValue(reply({ issues: [ISSUE] }));
+    await expect(createAtlassianClients().getAssetStatus(ASSET)).resolves.toMatchObject({ assetId: ASSET, operationalState: 'MAINTENANCE_OPEN', openMaintenanceIssueKeys: ['MNT-7'] });
+    mocks.store.set(`asset:${ASSET}`, { ...stored, operationalState: 'DEGRADED' });
+    await expect(createAtlassianClients().getAssetStatus(ASSET)).resolves.toMatchObject({ operationalState: 'DEGRADED', openMaintenanceIssueKeys: ['MNT-7'] });
+  });
+  it('getAssetStatus returns null without live issues or without a KVS asset record', async () => {
+    await activate();
+    mocks.requestJira.mockResolvedValue(reply({ issues: [] }));
+    await expect(createAtlassianClients().getAssetStatus(ASSET)).resolves.toBeNull();
+    mocks.requestJira.mockResolvedValue(reply({ issues: [ISSUE] }));
+    mocks.store.delete(`asset:${ASSET}`);
+    await expect(createAtlassianClients().getAssetStatus(ASSET)).resolves.toBeNull();
+  });
+  it('getSopMetadata returns the KVS metadata (changed steps, "v2.1") only when a live SOP page exists', async () => {
+    await activate();
+    liveConfluence();
+    const sop = await createAtlassianClients().getSopMetadata('CHEM-SOP-01');
+    expect(sop).toMatchObject({ sopId: 'CHEM-SOP-01', latestApprovedVersion: 'v2.1' });
+    expect(sop?.changedStepIds.length).toBeGreaterThan(0);
+    mocks.requestConfluence.mockReset();
+    mocks.requestConfluence.mockResolvedValue(reply({}, 404));
+    await expect(createAtlassianClients().getSopMetadata('CHEM-SOP-01')).resolves.toBeNull();
+  });
+  it('syncActiveSopToConfluence publishes the SOP and points the KVS CONFLUENCE_SOP link at the live URL', async () => {
+    await activate();
+    mocks.requestConfluence
+      .mockResolvedValueOnce(reply(SPACES))
+      .mockResolvedValueOnce(reply({ results: [] }))
+      .mockResolvedValueOnce(reply({ id: '88', _links: LINKS }));
+    const result = await syncActiveSopToConfluence(createHandlerDeps());
+    expect(result.pageId).toBe('88');
+    expect(result.title).toMatch(/^CHEM-SOP-01 - .* \(v2\.1\)$/);
+    const links = mocks.store.get(`twg:${ASSET}`) as { targetType: string; url: string }[];
+    expect(links.filter((l) => l.targetType === 'CONFLUENCE_SOP')).toEqual([expect.objectContaining({ url: result.url })]);
+    expect(result.url).toBe('https://acme.atlassian.net/wiki/spaces/SAFERANGE/pages/77/Report');
+  });
+});
+
+describe('syncSopToConfluence resolver', () => {
+  it('is registered in the Forge handler and returns { pageId, url, title }', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    await handler({ call: { functionKey: 'loadDemoPreset', payload: { presetId: 'chemical' } }, context: {} }, {});
+    mocks.requestConfluence
+      .mockResolvedValueOnce(reply(SPACES))
+      .mockResolvedValueOnce(reply({ results: [] }))
+      .mockResolvedValueOnce(reply({ id: '88', _links: LINKS }));
+    const invoke = handler as unknown as (request: unknown, backend: unknown) => Promise<unknown>;
+    await expect(invoke({ call: { functionKey: 'syncSopToConfluence' }, context: {} }, {})).resolves.toEqual({
+      pageId: '88',
+      url: 'https://acme.atlassian.net/wiki/spaces/SAFERANGE/pages/77/Report',
+      title: expect.stringMatching(/^CHEM-SOP-01 - /),
+    });
   });
 });

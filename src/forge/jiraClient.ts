@@ -1,14 +1,15 @@
 /**
- * PURPOSE: Live Jira identity lookup for the current Forge user (accountId, displayName, group names, safety-officers membership).
- * INPUT: the invoking user's Jira session via asUser().requestJira (GET /rest/api/3/myself?expand=groups).
- * OUTPUT: CurrentJiraActor { accountId, displayName, groups, isSafetyOfficer }.
- * CALLED BY: src/index.ts (getCurrentActor, requestWaiver, approveWaiver resolvers) and tests/handlers/forge-clients.test.ts.
- * CALLS: @forge/api, zod, src/shared/errors.ts. No business logic and no fallback identity.
+ * PURPOSE: Live Jira lookups: the current Forge user's identity (accountId, displayName, groups, safety-officers membership) and open maintenance issues for an asset.
+ * INPUT: the invoking user's Jira session via asUser().requestJira (GET /rest/api/3/myself?expand=groups); asApp().requestJira (GET /rest/api/3/search/jql) for maintenance issues.
+ * OUTPUT: CurrentJiraActor { accountId, displayName, groups, isSafetyOfficer }; MaintenanceIssue[] { key, summary, url }.
+ * CALLED BY: src/index.ts (getCurrentActor, requestWaiver, approveWaiver resolvers), src/forge/runtime.ts (asset/TWG lookups) and tests/handlers/forge-clients.test.ts.
+ * CALLS: @forge/api, zod, src/shared/{errors,logger}.ts. No business logic and no fallback identity.
  * IF IT BREAKS CHECK: tests/handlers/forge-clients.test.ts and the read:jira-user scope in manifest.yml.
  */
-import { asUser, route } from '@forge/api';
+import { asApp, asUser, route } from '@forge/api';
 import { z } from 'zod';
 import { SafeRangeError } from '../shared/errors';
+import { createLogger } from '../shared/logger';
 
 /** Jira group whose members may approve waivers. */
 export const SAFETY_OFFICERS_GROUP = 'safety-officers';
@@ -61,4 +62,53 @@ export async function fetchCurrentJiraActor(): Promise<CurrentJiraActor> {
     groups,
     isSafetyOfficer: groups.includes(SAFETY_OFFICERS_GROUP),
   };
+}
+
+const logger = createLogger('C8');
+const SAFE_ASSET_ID = /^[A-Za-z0-9_-]+$/;
+const SearchSchema = z.object({
+  issues: z.array(z.object({ key: z.string().min(1), self: z.url({ protocol: /^https$/ }), fields: z.object({ summary: z.string() }) })),
+});
+export interface MaintenanceIssue {
+  readonly key: string;
+  readonly summary: string;
+  readonly url: string;
+}
+/**
+ * Find open (statusCategory != Done) Jira issues that mention an asset, with their https browse URLs.
+ * The asset id is validated (letters, digits, hyphen, underscore only) before it goes into the JQL string.
+ * IN: assetId: string.
+ * OUT: up to 10 { key, summary, url }; [] (with a WARN log) when Jira returns no match, a non-2xx status (e.g. 403/404) or a malformed body, so callers fall back to Forge Storage.
+ * FAILS-WITH: SafeRangeError('C8', 'jira-maintenance', 'JIRA_INVALID_ASSET_ID') when assetId contains any other character; SafeRangeError('C8', 'jira-maintenance', 'JIRA_SEARCH_FAILED') on a transport error.
+ */
+export async function fetchOpenMaintenanceIssues(assetId: string): Promise<MaintenanceIssue[]> {
+  if (!SAFE_ASSET_ID.test(assetId)) {
+    throw new SafeRangeError('C8', 'jira-maintenance', 'JIRA_INVALID_ASSET_ID', 'assetId may contain only letters, digits, hyphen and underscore', {});
+  }
+  const jql = `statusCategory != Done AND text ~ "${assetId}"`;
+  let status: number;
+  let ok: boolean;
+  let body: unknown;
+  try {
+    const response = await asApp().requestJira(route`/rest/api/3/search/jql?jql=${jql}&fields=summary,status&maxResults=10`, {
+      headers: { Accept: 'application/json' },
+    });
+    ({ status, ok } = response);
+    body = ok ? await response.json() : undefined;
+  } catch (error) {
+    throw new SafeRangeError('C8', 'jira-maintenance', 'JIRA_SEARCH_FAILED', `Jira issue search failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+  if (!ok) {
+    logger.warn('jira-maintenance', 'Jira issue search returned a non-2xx status; using Forge Storage fallback', { assetId, status });
+    return [];
+  }
+  const parsed = SearchSchema.safeParse(body);
+  if (!parsed.success) {
+    logger.warn('jira-maintenance', 'Jira issue search response is malformed; using Forge Storage fallback', { assetId });
+    return [];
+  }
+  if (parsed.data.issues.length === 0) {
+    logger.warn('jira-maintenance', 'no open Jira issues mention this asset; using Forge Storage fallback', { assetId });
+  }
+  return parsed.data.issues.map((issue) => ({ key: issue.key, summary: issue.fields.summary, url: `${new URL(issue.self).origin}/browse/${issue.key}` }));
 }
