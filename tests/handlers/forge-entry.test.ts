@@ -49,6 +49,7 @@ const ASSET_ID = preset.activeShift.assetId;
 type ResolverFn = (request: { payload?: unknown }) => Promise<unknown>;
 
 const RESOLVER_NAMES = [
+  'acknowledgeDriftHold',
   'acknowledgeLatestSop',
   'approveWaiver',
   'checkWorkflowGate',
@@ -82,7 +83,7 @@ beforeEach(() => {
 });
 
 describe('resolver registration', () => {
-  it('registers all thirteen dashboard resolver functions and no others', async () => {
+  it('registers all fourteen dashboard resolver functions and no others', async () => {
     await seedActivePreset();
     const settled = await Promise.allSettled(RESOLVER_NAMES.map((name) => definition(name)({ payload: {} })));
     for (const outcome of settled) {
@@ -325,5 +326,41 @@ describe('live clock on a later UTC day (date alignment, spike isolation, clean 
       expect(Date.parse(step.scheduledAtIso)).toBeGreaterThan(nowMs);
       expect(Date.parse(step.completedAtIso ?? '')).toBeLessThanOrEqual(Date.parse(step.scheduledAtIso));
     }
+  });
+});
+describe('live sensor spike and supervisor drift sign-off through the Forge handler', () => {
+  type Report = { status: string; checks: { code: string; status: string; summary: string }[] };
+  type StateView = { preset: { activeShift: { shiftId: string; assetId: string; steps: { stepId: string }[] } } };
+  const LIVE_NOW = '2026-12-23T10:00:00Z';
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(LIVE_NOW));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  const drift = (report: Report) => report.checks.find((c) => c.code === 'DRIFT');
+  it('a 96.5 spike on a clean baseline turns the Readiness Check to HOLD, re-logging 22.5 returns it to PASS, and the drift review is refused while the breach is live', async () => {
+    const base = (await definition('loadCleanBaseline')({})) as StateView;
+    const { shiftId, assetId, steps } = base.preset.activeShift;
+    const stepId = steps[1]?.stepId ?? '';
+    const check = async () => (await definition('runReadinessCheck')({ payload: { shiftId, assetId } })) as Report;
+    expect((await check()).status).toBe('PASS');
+    const event = { type: 'SENSOR_SPIKE', shiftId, assetId, payload: { stepId, sensorValue: 96.5 } };
+    await definition('injectSimulatedEvent')({ payload: { event } });
+    const held = await check();
+    expect(held.status).toBe('HOLD');
+    expect(drift(held)?.status).toBe('FAIL');
+    expect(drift(held)?.summary).toContain(`Live sensor breach: step ${stepId} reading 96.5 exceeds safe limit`);
+    await expect(definition('acknowledgeDriftHold')({ payload: { shiftId, reviewerId: 'sup-1', reason: 'Looked at it, seems fine' } })).rejects.toMatchObject({ code: 'LIVE_SENSOR_BREACH' });
+    await definition('logStepCheck')({ payload: { shiftId, stepId, operatorId: 'op-9', sensorValue: 22.5 } });
+    const cleared = await check();
+    expect(cleared.status).toBe('PASS');
+    expect(drift(cleared)?.status).toBe('PASS');
+  });
+  it('acknowledgeDriftHold validates its payload', async () => {
+    await definition('loadCleanBaseline')({});
+    await expect(definition('acknowledgeDriftHold')({ payload: { shiftId: 'x', reviewerId: ' ', reason: 'long enough reason' } })).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
+    await expect(definition('acknowledgeDriftHold')({ payload: { shiftId: 'x', reviewerId: 'sup', reason: 'short' } })).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
   });
 });

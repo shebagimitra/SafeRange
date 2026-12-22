@@ -6,11 +6,13 @@ interface Props {
   shift: ShiftRecord;
   changedStepIds: string[];
   busy: boolean;
+  /** Safe upper sensor limit of the shift's asset (from the stored heartbeats), or null when unknown. */
+  sensorLimit: number | null;
   onSignOff: (stepId: string, operatorId: string, sensorValue: number | null) => Promise<void>;
 }
 
 /** Shift step cards. An incomplete card opens an inline sign-off form that calls logStepCheck. */
-export function Checklist({ shift, changedStepIds, busy, onSignOff }: Props) {
+export function Checklist({ shift, changedStepIds, busy, sensorLimit, onSignOff }: Props) {
   const [openStep, setOpenStep] = useState<string | null>(null);
   const [operator, setOperator] = useState('');
   const [sensor, setSensor] = useState('');
@@ -51,12 +53,14 @@ export function Checklist({ shift, changedStepIds, busy, onSignOff }: Props) {
         {shift.steps.map((step) => {
           const complete = step.completedAtIso !== null;
           const isOpen = openStep === step.stepId;
+          const overLimit = sensorLimit !== null && step.sensorValue !== null && step.sensorValue > sensorLimit;
           const body = (
             <>
               <span className="step-id">{step.stepId}</span>
               {stepLabel(step.stepId) && <span className="step-name">{stepLabel(step.stepId)}</span>}
               {changedStepIds.includes(step.stepId) && <span className="tag tag-rev">Revised in SOP</span>}
               <span className={`tag ${complete ? 'tag-done' : 'tag-open'}`}>{complete ? 'Signed off' : 'Open'}</span>
+              {overLimit && <span className="tag tag-over">OVER LIMIT</span>}
               <span className="step-line">Due {clockTime(step.scheduledAtIso)}</span>
               {complete && (
                 <span className="step-line">
@@ -70,13 +74,16 @@ export function Checklist({ shift, changedStepIds, busy, onSignOff }: Props) {
           return (
             <li key={step.stepId} className={`step ${complete ? 'step-complete' : 'step-incomplete'}`}>
               {complete ? (
-                <div className="step-main">{body}</div>
+                <div className="step-main">
+                  {body}
+                  <button type="button" className="btn-link reverify" aria-expanded={isOpen} aria-label={`Re-verify step ${step.stepId}`} disabled={busy} onClick={() => toggle(step.stepId)}>Re-verify</button>
+                </div>
               ) : (
                 <button className="step-main step-btn" aria-expanded={isOpen} aria-label={`Sign off step ${step.stepId}`} onClick={() => toggle(step.stepId)}>
                   {body}
                 </button>
               )}
-              {isOpen && !complete && (
+              {isOpen && (
                 <form
                   className="signoff"
                   onSubmit={(e) => {
@@ -93,7 +100,7 @@ export function Checklist({ shift, changedStepIds, busy, onSignOff }: Props) {
                     <input value={sensor} onChange={(e) => setSensor(e.target.value)} inputMode="decimal" autoComplete="off" />
                   </label>
                   {formError && <p className="form-error" role="alert">{formError}</p>}
-                  <button type="submit" className="btn-primary" disabled={busy}>Sign Off Step</button>
+                  <button type="submit" className="btn-primary" disabled={busy}>{complete ? 'Log Re-verification' : 'Sign Off Step'}</button>
                 </form>
               )}
             </li>

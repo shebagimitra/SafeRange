@@ -18,6 +18,7 @@ import { ShiftRecordSchema, type ShiftRecord } from '../../src/contracts/shift';
 import { WaiverRecordSchema, type WaiverRecord } from '../../src/contracts/waiver';
 import { getDriftHistory, runReadinessCheck as rovoRunReadinessCheck } from '../../src/handlers/rovo';
 import {
+  acknowledgeDriftHold,
   acknowledgeLatestSop,
   approveWaiver,
   checkWorkflowGate,
@@ -119,13 +120,25 @@ function makeEnv(options: { seedStorage?: boolean; clients?: Partial<AtlassianCl
   return { deps, store, setSpy, clients };
 }
 
+/** Today's live heartbeat the handler synthesizes from the fixture shift (step-1 signed 10 min late at 72.5, step-2 overdue and unsigned); it replaces the stored same-date entry. */
+const liveFixtureBeat: HeartbeatRecord = HeartbeatRecordSchema.parse({
+  dateIso: '2026-12-20',
+  shiftId: SHIFT_ID,
+  assetId: ASSET_ID,
+  lateMinutes: 10,
+  missingStepIds: ['step-2'],
+  maxSensorReading: 72.5,
+  sensorUpperLimit: 100,
+  activeWaiverCount: 0,
+  auditStatus: 'EXCEPTION',
+});
 /** What C1-C4 must produce for the fixture inputs; handlers have to match it exactly (zero logic in C8). */
 function expectedReadiness(): unknown {
   return evaluateReadiness({
     shiftId: SHIFT_ID,
     asset,
     sopCheck: verifySopRevision(shift, preset.sop),
-    drift: assessDrift(ASSET_ID, preset.heartbeats),
+    drift: assessDrift(ASSET_ID, [...preset.heartbeats.filter((beat) => beat.dateIso !== '2026-12-20'), liveFixtureBeat]),
     twgLinks: preset.twgLinks,
     nowIso: NOW,
   });
@@ -697,5 +710,92 @@ describe('resolvers.loadCleanBaseline', () => {
   });
   it('rejects unknown payload keys', async () => {
     await expectC8(loadCleanBaseline(baselineEnv().deps, { presetId: 'chemical', extra: 1 }), 'validate-payload', 'PAYLOAD_INVALID');
+  });
+});
+
+describe('live sensor spike, re-verification and supervisor drift sign-off (real seeds)', () => {
+  const seeds = createSeedLoader({ chemical: chemicalSeed, nuclear: nuclearSeed, explosives: explosivesSeed });
+  const NOW_LIVE = '2026-12-23T10:00:00Z';
+  function liveEnv(): Env {
+    const env = makeEnv({ seedStorage: false, nowIso: NOW_LIVE });
+    Object.assign(env.deps.seeds, seeds);
+    env.clients.getAssetStatus.mockImplementation((assetId: string) => Promise.resolve(structuredClone(env.store.get(assetFallbackKey(assetId)) ?? null)));
+    env.clients.getSopMetadata.mockImplementation((sopId: string) => Promise.resolve(structuredClone(env.store.get(sopFallbackKey(sopId)) ?? null)));
+    env.clients.getTwgLinks.mockImplementation((assetId: string) => Promise.resolve(structuredClone(env.store.get(twgFallbackKey(assetId)) ?? [])));
+    return env;
+  }
+  const drift = (report: { checks: { code: string; status: string; summary: string }[] }) => report.checks.find((c) => c.code === 'DRIFT');
+  const spikeEvent = (shiftId: string, assetId: string, stepId: string) => ({ event: { type: 'SENSOR_SPIKE', shiftId, assetId, payload: { stepId, sensorValue: 96.5 } } });
+  const review = { reviewerId: 'sup-1', reason: 'Reviewed drift trend with the shift lead' };
+
+  it('SENSOR_SPIKE 96.5 on a clean baseline gives HOLD with DRIFT FAIL; re-logging 22.5 returns PASS', async () => {
+    const env = liveEnv();
+    const { preset: base } = await loadCleanBaseline(env.deps);
+    const { shiftId, assetId } = base.activeShift;
+    const stepId = base.activeShift.steps[1]?.stepId ?? '';
+    const limit = (env.store.get(heartbeatsKey(assetId)) as HeartbeatRecord[])[0]?.sensorUpperLimit ?? 0;
+    await injectSimulatedEvent(env.deps, spikeEvent(shiftId, assetId, stepId));
+    const held = await runReadinessCheck(env.deps, { shiftId, assetId });
+    expect(ReadinessReportSchema.parse(held).status).toBe('HOLD');
+    expect(drift(held)).toMatchObject({ status: 'FAIL' });
+    expect(drift(held)?.summary).toContain(`Live sensor breach: step ${stepId} reading 96.5 exceeds safe limit ${limit}`);
+    await logStepCheck(env.deps, { shiftId, stepId, operatorId: 'op-9', sensorValue: 22.5 });
+    const cleared = await runReadinessCheck(env.deps, { shiftId, assetId });
+    expect(cleared.status).toBe('PASS');
+    expect(cleared.checks.map((c) => c.status)).toEqual(['PASS', 'PASS', 'PASS', 'PASS']);
+  });
+
+  it('logStepCheck re-verifies a signed step: overwrites reading and operator, never moves the sign-off time later', async () => {
+    const env = liveEnv();
+    const { preset: base } = await loadCleanBaseline(env.deps);
+    const original = base.activeShift.steps[1];
+    const updated = await logStepCheck(env.deps, { shiftId: base.activeShift.shiftId, stepId: original?.stepId, operatorId: 'op-9', sensorValue: 22.5 });
+    const step = updated.steps.find((s) => s.stepId === original?.stepId);
+    expect(step).toMatchObject({ operatorId: 'op-9', sensorValue: 22.5 });
+    expect(Date.parse(step?.completedAtIso ?? '')).toBeLessThanOrEqual(Date.parse(NOW_LIVE));
+  });
+
+  it('acknowledgeDriftHold rejects a live breach, clears a historical drift HOLD to PASS keeping history intact, and a new sandbox fault clears the review', async () => {
+    const env = liveEnv();
+    const { preset: base } = await loadCleanBaseline(env.deps);
+    const { shiftId, assetId } = base.activeShift;
+    const stepId = base.activeShift.steps[1]?.stepId ?? '';
+    const clean = env.store.get(heartbeatsKey(assetId)) as HeartbeatRecord[];
+    const creeping = clean.map((beat, i) => (i < 4 ? { ...beat, maxSensorReading: (beat.sensorUpperLimit ?? 0) * 0.95 } : beat));
+    env.store.set(heartbeatsKey(assetId), creeping);
+    const held = await runReadinessCheck(env.deps, { shiftId, assetId });
+    expect(held.status).toBe('HOLD');
+    expect(drift(held)?.status).toBe('FAIL');
+
+    await expectC8(acknowledgeDriftHold(env.deps, { shiftId, reviewerId: ' ', reason: review.reason }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(acknowledgeDriftHold(env.deps, { shiftId, reviewerId: 'sup-1', reason: 'too short' }), 'validate-payload', 'PAYLOAD_INVALID');
+
+    await injectSimulatedEvent(env.deps, spikeEvent(shiftId, assetId, stepId));
+    await expectC8(acknowledgeDriftHold(env.deps, { shiftId, ...review }), 'acknowledge-drift', 'LIVE_SENSOR_BREACH');
+    await logStepCheck(env.deps, { shiftId, stepId, operatorId: 'op-9', sensorValue: 22.5 });
+
+    const cleared = await acknowledgeDriftHold(env.deps, { shiftId, ...review });
+    expect(ReadinessReportSchema.parse(cleared).status).toBe('PASS');
+    expect(drift(cleared)).toMatchObject({ status: 'PASS', summary: `Drift reviewed & cleared by sup-1: ${review.reason}` });
+    expect(env.store.get(`drift-review:${shiftId}` as StorageKey)).toMatchObject({ shiftId, reviewerId: 'sup-1', reason: review.reason, reviewedAtIso: NOW_LIVE });
+    expect(env.store.get(heartbeatsKey(assetId))).toEqual(creeping);
+
+    await injectSimulatedEvent(env.deps, spikeEvent(shiftId, assetId, stepId));
+    expect(env.store.get(`drift-review:${shiftId}` as StorageKey)).toBeNull();
+    const again = await runReadinessCheck(env.deps, { shiftId, assetId });
+    expect(again.status).toBe('HOLD');
+    expect(drift(again)?.status).toBe('FAIL');
+  });
+
+  it('loadDemoPreset and loadCleanBaseline clear a stored drift review', async () => {
+    const env = liveEnv();
+    const { preset: base } = await loadCleanBaseline(env.deps);
+    const key = `drift-review:${base.activeShift.shiftId}` as StorageKey;
+    env.store.set(key, { shiftId: base.activeShift.shiftId, reviewerId: 'sup-1', reason: review.reason, reviewedAtIso: NOW_LIVE });
+    await loadDemoPreset(env.deps, { presetId: 'chemical' });
+    expect(env.store.get(key)).toBeNull();
+    env.store.set(key, { shiftId: base.activeShift.shiftId, reviewerId: 'sup-1', reason: review.reason, reviewedAtIso: NOW_LIVE });
+    await loadCleanBaseline(env.deps);
+    expect(env.store.get(key)).toBeNull();
   });
 });

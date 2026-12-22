@@ -297,7 +297,9 @@ describe('chemical: five-step flow through the real handlers', () => {
     expect(c1?.operatorId).toBe('operator-1');
     expect(afterLog.preset.activeShift.steps.filter((step) => step.completedAtIso !== null)).toHaveLength(1);
     expect(afterLog.lastReadiness).toEqual(dashboardReport);
-    await expect(logStepCheck(deps, { shiftId, stepId: 'C1', operatorId: 'operator-2', sensorValue: null })).rejects.toThrow(/STEP_ALREADY_COMPLETED/);
+    // Re-verification of a signed step is allowed: reading and operator are overwritten, the sign-off time never moves later.
+    const reVerified = await logStepCheck(deps, { shiftId, stepId: 'C1', operatorId: 'operator-2', sensorValue: null });
+    expect(reVerified.steps.find((step) => step.stepId === 'C1')).toMatchObject({ operatorId: 'operator-2', sensorValue: null });
 
     // 5. injectSimulatedEvent
     const injected = await injectSimulatedEvent(deps, {

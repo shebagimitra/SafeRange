@@ -79,6 +79,7 @@ export interface ResolverMap {
   approveWaiver: { req: ApproveWaiverPayload; res: WaiverRecord };
   checkWorkflowGate: { req: { shiftId: string }; res: ValidationDecision };
   acknowledgeLatestSop: { req: { shiftId: string }; res: DashboardState };
+  acknowledgeDriftHold: { req: { shiftId: string; reviewerId: string; reason: string }; res: ReadinessReport };
   syncSopToConfluence: { req: undefined; res: SopSyncResult };
 }
 export type ResolverName = keyof ResolverMap;

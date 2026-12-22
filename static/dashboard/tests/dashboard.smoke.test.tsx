@@ -613,7 +613,53 @@ describe('P7 judge polish', () => {
     // The spike alone must not fabricate a late sign-off.
     expect(screen.getByTestId('live-lateness')).toHaveTextContent('0');
   });
-  it('names the deployed Rovo agent SafeRange Shift Reporter', async () => {
+  it('Clean baseline -> Sensor Spike 96.5 -> HOLD with a breach hint -> Re-verify C1 with 22.5 returns the Readiness Check to PASS', async () => {
+    const user = userEvent.setup();
+    const calls = spyBridge();
+    render(<App />);
+    await ready();
+    await user.click(screen.getByRole('button', { name: 'Load All-Green Baseline' }));
+    await waitFor(() => expect(screen.getByTestId('readiness-badge')).toHaveTextContent('PASS'));
+    await user.click(screen.getByRole('button', { name: /Sensor Spike 96\.5/ }));
+    await waitFor(() => expect(screen.getByTestId('readiness-badge')).toHaveTextContent('HOLD'));
+    expect(screen.getByTestId('layer-DRIFT')).toHaveClass('layer-FAIL');
+    expect(screen.getByText('Re-verify the over-limit step in the Shift Checklist below to clear this breach.')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Clear Drift Hold' })).not.toBeInTheDocument();
+    const c1 = within(screen.getByRole('list', { name: 'Shift checklist' })).getAllByRole('listitem')[0]!;
+    expect(c1).toHaveTextContent('OVER LIMIT');
+    const gateBefore = calls.filter((c) => c === 'checkWorkflowGate').length;
+    await user.click(within(c1).getByRole('button', { name: 'Re-verify step C1' }));
+    await user.type(within(c1).getByLabelText('Operator ID'), 'op-1');
+    await user.type(within(c1).getByLabelText('Sensor reading (optional)'), '22.5');
+    await user.click(within(c1).getByRole('button', { name: 'Log Re-verification' }));
+    await waitFor(() => expect(screen.getByTestId('readiness-badge')).toHaveTextContent('PASS'));
+    expect(screen.getByTestId('layer-DRIFT')).toHaveClass('layer-PASS');
+    expect(c1).not.toHaveTextContent('OVER LIMIT');
+    await waitFor(() => expect(calls.filter((c) => c === 'checkWorkflowGate').length).toBeGreaterThan(gateBefore));
+    expect(screen.queryByText(/Re-verify the over-limit step/)).not.toBeInTheDocument();
+  });
+  it('Chemical preset -> Adopt Latest SOP -> Clear Drift Hold turns all 4 Swiss Cheese layers to PASS', async () => {
+    const user = userEvent.setup();
+    const calls = spyBridge();
+    render(<App />);
+    await ready();
+    await user.click(screen.getByRole('button', { name: /Adopt Latest SOP/ }));
+    await waitFor(() => expect(screen.getByTestId('layer-SOP')).toHaveClass('layer-PASS'));
+    expect(screen.getByTestId('layer-DRIFT')).not.toHaveClass('layer-PASS');
+    await user.type(screen.getByLabelText('Supervisor sign-off reason'), 'short');
+    await user.click(screen.getByRole('button', { name: 'Clear Drift Hold' }));
+    expect(await screen.findByText('Reason must be at least 10 characters.')).toBeInTheDocument();
+    await user.clear(screen.getByLabelText('Supervisor sign-off reason'));
+    await user.type(screen.getByLabelText('Supervisor sign-off reason'), 'Trend reviewed with the shift lead');
+    await user.click(screen.getByRole('button', { name: 'Clear Drift Hold' }));
+    await waitFor(() => expect(screen.getByTestId('layer-DRIFT')).toHaveClass('layer-PASS'));
+    expect(calls).toContain('acknowledgeDriftHold');
+    for (const code of ['ASSET', 'SOP', 'DRIFT', 'TWG']) {
+      expect(screen.getByTestId(`layer-${code}`)).toHaveClass('layer-PASS');
+    }
+    expect(screen.getByText(/Drift reviewed & cleared by op-1: Trend reviewed with the shift lead/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Clear Drift Hold' })).not.toBeInTheDocument();
+  });  it('names the deployed Rovo agent SafeRange Shift Reporter', async () => {
     render(<App />);
     await ready();
     expect(screen.getByRole('heading', { name: 'Ask SafeRange (Rovo)' }).closest('section')).toHaveTextContent('SafeRange Shift Reporter');

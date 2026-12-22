@@ -35,11 +35,29 @@ function Hole({ cx, status }: { cx: number; status: CheckStatus }) {
 
 interface Props {
   report: ReadinessReport | null;
+  busy?: boolean;
+  /** Currently selected actor/user id, recorded as the reviewer of a drift sign-off. */
+  reviewerId?: string;
+  /** Records a supervisor drift review; resolves to an error message, or null on success. */
+  onClearDrift?: (reason: string) => Promise<string | null>;
 }
+const MIN_DRIFT_REASON = 10;
+const LIVE_BREACH_PREFIX = 'Live sensor breach';
 
 /** Four-layer "Swiss cheese" defense diagram. Statuses come straight from the deterministic readiness checks. */
-export function SwissCheese({ report }: Props) {
+export function SwissCheese({ report, busy = false, reviewerId = '', onClearDrift }: Props) {
   const [hover, setHover] = useState<CheckCode | null>(null);
+  const [driftReason, setDriftReason] = useState('');
+  const [driftError, setDriftError] = useState<string | null>(null);
+  const submitDrift = async () => {
+    if (!onClearDrift) return;
+    if (driftReason.trim().length < MIN_DRIFT_REASON) return setDriftError(`Reason must be at least ${MIN_DRIFT_REASON} characters.`);
+    if (reviewerId.trim() === '') return setDriftError('No reviewer selected.');
+    setDriftError(null);
+    const error = await onClearDrift(driftReason.trim());
+    if (error === null) setDriftReason('');
+    else setDriftError(error);
+  };
   const statusOf = (code: CheckCode): CheckStatus | null => report?.checks.find((c) => c.code === code)?.status ?? null;
   const summaryOf = (code: CheckCode): string => report?.checks.find((c) => c.code === code)?.summary ?? 'Not evaluated yet.';
   const statuses = LAYERS.map((l) => statusOf(l.code));
@@ -120,6 +138,8 @@ export function SwissCheese({ report }: Props) {
       <ul className="layer-cards" aria-label="Evidence">
         {LAYERS.map((layer) => {
           const status = statusOf(layer.code);
+          const liveBreach = layer.code === 'DRIFT' && status === 'FAIL' && summaryOf('DRIFT').includes(LIVE_BREACH_PREFIX);
+          const canReview = layer.code === 'DRIFT' && (status === 'WARN' || status === 'FAIL') && !liveBreach && onClearDrift !== undefined;
           return (
             <li key={layer.code} className={`layer-card ${status ? `lc-${status}` : ''} ${hover === layer.code ? 'active' : ''}`}>
               <div className="lc-top">
@@ -128,6 +148,24 @@ export function SwissCheese({ report }: Props) {
               </div>
               <div className="lc-plain">{status ? PLAIN[status] : 'Not evaluated'}</div>
               <p className="lc-summary"><span className="visually-hidden">{layer.code}: </span>{summaryOf(layer.code)}</p>
+              {liveBreach && <p className="drift-hint" role="note">Re-verify the over-limit step in the Shift Checklist below to clear this breach.</p>}
+              {canReview && (
+                <form
+                  className="drift-review"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void submitDrift();
+                  }}
+                >
+                  <label>
+                    <span className="visually-hidden">Supervisor sign-off reason</span>
+                    <input value={driftReason} onChange={(e) => setDriftReason(e.target.value)} placeholder="Supervisor sign-off reason (min 10 chars)" aria-label="Supervisor sign-off reason" autoComplete="off" />
+                  </label>
+                  {driftError && <p className="form-error" role="alert">{driftError}</p>}
+                  <button type="submit" className="btn-primary" disabled={busy}>Clear Drift Hold</button>
+                  <span className="muted small">Reviewing as {reviewerId}</span>
+                </form>
+              )}
             </li>
           );
         })}

@@ -9,7 +9,7 @@ import { Launchpad } from './components/Launchpad';
 import { RovoPanel } from './components/RovoPanel';
 import { Sandbox, describeEvent, sandboxCards, type ActivityEntry, type SandboxCard } from './components/Sandbox';
 import { SwissCheese } from './components/SwissCheese';
-import { Waivers, type WaiverActor } from './components/Waivers';
+import { DEMO_ACTORS, Waivers, type WaiverActor } from './components/Waivers';
 import type { DashboardState, PresetId, ReadinessReport, ValidationDecision } from './types';
 import { errorMessage, formatVersion, friendlyError, isPresetNotFound, sameVersion, timeStamp } from './util';
 
@@ -36,6 +36,8 @@ export function App() {
   const [gate, setGate] = useState<ValidationDecision | null>(null);
   const [gateError, setGateError] = useState<string | null>(null);
   const [gateNonce, setGateNonce] = useState(0);
+  const [reviewerId, setReviewerId] = useState(DEMO_ACTORS[0]?.id ?? '');
+  const onActorChange = useCallback((id: string | null) => setReviewerId(id ?? ''), []);
 
   const run = useCallback(async (action: () => Promise<void>) => {
     setBusy(true);
@@ -210,8 +212,25 @@ export function App() {
       addLog(`Step ${stepId} signed off by ${operatorId}`);
       setToast({ kind: 'ok', title: `Step ${stepId} signed off`, text: `Recorded for ${operatorId}.` });
       await refreshReadiness(updated.shiftId, updated.assetId);
+      setGateNonce((n) => n + 1);
     });
 
+  /** Supervisor Drift Sign-Off: records an auditable review for the active shift. Resolves to an error text, or null on success. */
+  const clearDriftHold = async (reason: string): Promise<string | null> => {
+    if (!shift) return null;
+    setBusy(true);
+    try {
+      const next = await invoke('acknowledgeDriftHold', { shiftId: shift.shiftId, reviewerId, reason });
+      setReport(next);
+      addLog(`Drift hold reviewed and cleared by ${reviewerId}: ${reason}`);
+      setToast({ kind: 'ok', title: 'Drift review recorded', text: `Readiness check shows ${next.status.replace('_', ' ')}. The supervisor decides.` });
+      return null;
+    } catch (err) {
+      return friendlyError(errorMessage(err)).text;
+    } finally {
+      setBusy(false);
+    }
+  };
   const publishSop = () =>
     run(async () => {
       if (!shift) return;
@@ -232,6 +251,11 @@ export function App() {
       setGateNonce((n) => n + 1);
       setToast({ kind: 'ok', title: 'Latest SOP adopted', text: `Now on ${formatVersion(adopted.sopVersionUsed)}. Readiness check shows ${result.status.replace('_', ' ')}. The supervisor decides.` });
     });
+  const sensorLimit =
+    [...(state?.preset.heartbeats ?? [])]
+      .filter((h) => h.assetId === shift?.assetId && h.sensorUpperLimit !== null)
+      .sort((a, b) => (a.dateIso < b.dateIso ? -1 : a.dateIso > b.dateIso ? 1 : 0))
+      .pop()?.sensorUpperLimit ?? null;
   const closeInspector = useCallback(() => setInspected(null), []);
   const links = report?.twgLinks ?? state?.preset.twgLinks ?? [];
 
@@ -283,15 +307,15 @@ export function App() {
               </div>
             )}
             <div className="grid-main">
-              <SwissCheese report={report} />
+              <SwissCheese report={report} busy={busy} reviewerId={reviewerId} onClearDrift={clearDriftHold} />
               <TwgLinkList links={links} onInspect={setInspected} busy={busy} onPublishSop={() => void publishSop()} />
             </div>
             <TelemetryPanel state={state} highlightKey={highlight} />
             <div className="grid-two">
-              <Checklist shift={shift} changedStepIds={state.preset.sop.changedStepIds} busy={busy} onSignOff={signOff} />
+              <Checklist shift={shift} changedStepIds={state.preset.sop.changedStepIds} busy={busy} sensorLimit={sensorLimit} onSignOff={signOff} />
               <Equipment assets={state.preset.assets} activeAssetId={shift.assetId} />
             </div>
-            <Waivers shift={shift} waivers={state.waivers} gate={gate} gateError={gateError} busy={busy} onRecheck={() => setGateNonce((n) => n + 1)} onRequest={requestWaiver} onApprove={approveWaiver} />
+            <Waivers shift={shift} waivers={state.waivers} gate={gate} gateError={gateError} busy={busy} onRecheck={() => setGateNonce((n) => n + 1)} onRequest={requestWaiver} onApprove={approveWaiver} onActorChange={onActorChange} />
             <div className="grid-two">
               <Sandbox cards={sandboxCards(state)} log={log} busy={busy} onInject={(c) => void inject(c)} onBaseline={() => void loadBaseline()} />
               <RovoPanel

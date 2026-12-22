@@ -14,7 +14,7 @@ import { approveWaiverRequest, createWaiverRequest } from '../components/waiver-
 import { verifySopRevision } from '../components/sop-verifier/index';
 import { AssetStatusSchema } from '../contracts/asset';
 import { FiniteNumber, NonEmptyString } from '../contracts/common';
-import { ReadinessReportSchema, type ReadinessReport } from '../contracts/readiness';
+import { ReadinessReportSchema, type ReadinessCheck, type ReadinessReport } from '../contracts/readiness';
 import { HeartbeatRecordSchema, type HeartbeatRecord } from '../contracts/heartbeat';
 import { IndustryPresetSchema, PresetIdSchema, SimulatedEventSchema, type IndustryPreset } from '../contracts/sandbox';
 import { ShiftRecordSchema, type ShiftRecord } from '../contracts/shift';
@@ -30,6 +30,7 @@ import {
   twgFallbackKey,
   waiversKey,
   type HandlerDeps,
+  type StorageKey,
 } from '../shared/atlassian-clients';
 import { createLogger } from '../shared/logger';
 import {
@@ -85,6 +86,8 @@ const ApproveWaiverPayloadSchema = z.strictObject({
   approverRoles: z.array(z.string()),
   durationMinutes: FiniteNumber,
 });
+const DriftReviewPayloadSchema = z.strictObject({ shiftId: NonEmptyString, reviewerId: z.string().trim().min(1), reason: z.string().trim().min(10) });
+const StoredDriftReviewSchema = z.strictObject({ shiftId: NonEmptyString, reviewerId: NonEmptyString, reason: NonEmptyString, reviewedAtIso: NonEmptyString }).nullable();
 const CheckGatePayloadSchema = z.strictObject({ shiftId: NonEmptyString });
 const AcknowledgeSopPayloadSchema = z.strictObject({ shiftId: NonEmptyString });
 const MAX_ID_ATTEMPTS = 1000;
@@ -110,14 +113,18 @@ export async function runReadinessCheck(deps: HandlerDeps, payload?: unknown): P
   const latestSop = await loadSop(deps, shift.sopId);
   const twgLinks = await loadTwgLinks(deps, assetId);
   const heartbeats = await loadHeartbeats(deps, assetId);
-  const report = evaluateReadiness({
+  const nowIso = deps.clock.nowIso();
+  const breaches = liveSensorBreaches(shift, latestSensorLimit(heartbeats, assetId));
+  const base = evaluateReadiness({
     shiftId,
     asset,
     sopCheck: verifySopRevision(shift, latestSop),
-    drift: assessDrift(assetId, heartbeats),
+    drift: assessDrift(assetId, withLiveHeartbeat(heartbeats, shift, nowIso)),
     twgLinks,
-    nowIso: deps.clock.nowIso(),
+    nowIso,
   });
+  const review = await loadDriftReview(deps, shiftId);
+  const report = applyDriftOverrides(base, breaches, review);
   await writeKey(deps, readinessKey(shiftId), report, 'store-readiness');
   logger.info('readiness', 'readiness check finished', { shiftId, assetId, status: report.status });
   return report;
@@ -135,11 +142,11 @@ export async function getDashboardState(deps: HandlerDeps): Promise<DashboardSta
 }
 
 /**
- * Record a completed step sign-off on a stored shift, stamped with the injected clock.
+ * Record (or re-verify) a step sign-off on a stored shift, stamped with the injected clock; a re-verification overwrites reading and operator and never moves the sign-off time later.
  * IN: deps: HandlerDeps; payload: unknown ({ shiftId, stepId, operatorId: non-empty strings; sensorValue: finite number | null }).
  * OUT: the updated, validated ShiftRecord (also stored at `shift:<shiftId>`); other steps are unchanged.
  * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); ('C8', 'load-shift', 'SHIFT_NOT_FOUND');
- *             ('C8', 'log-step', 'STEP_NOT_FOUND' | 'STEP_ALREADY_COMPLETED' | 'SHIFT_INVALID'); storage errors from src/handlers/internal.ts.
+ *             ('C8', 'log-step', 'STEP_NOT_FOUND' | 'SHIFT_INVALID'); storage errors from src/handlers/internal.ts.
  */
 export async function logStepCheck(deps: HandlerDeps, payload?: unknown): Promise<ShiftRecord> {
   const { shiftId, stepId, operatorId, sensorValue } = parsePayload(LogStepPayloadSchema, payload);
@@ -148,10 +155,10 @@ export async function logStepCheck(deps: HandlerDeps, payload?: unknown): Promis
   if (target === undefined) {
     throw c8Error('log-step', 'STEP_NOT_FOUND', `step ${stepId} is not in shift ${shiftId}`);
   }
-  if (target.completedAtIso !== null) {
-    throw c8Error('log-step', 'STEP_ALREADY_COMPLETED', `step ${stepId} of shift ${shiftId} was already signed off at ${target.completedAtIso}`);
-  }
-  const completedAtIso = deps.clock.nowIso();
+  // Re-verification of a signed step is allowed (new reading/operator). The sign-off time never moves later than the original,
+  // so a re-check cannot manufacture lateness that the first sign-off did not have.
+  const nowIso = deps.clock.nowIso();
+  const completedAtIso = target.completedAtIso !== null && Date.parse(target.completedAtIso) < Date.parse(nowIso) ? target.completedAtIso : nowIso;
   const candidate = {
     ...shift,
     steps: shift.steps.map((step) => (step.stepId === stepId ? { ...step, completedAtIso, operatorId, sensorValue } : step)),
@@ -163,6 +170,88 @@ export async function logStepCheck(deps: HandlerDeps, payload?: unknown): Promis
   await writeKey(deps, shiftKey(shiftId), parsed.data, 'log-step');
   logger.info('log-step', 'step sign-off recorded', { shiftId, stepId, completedAtIso });
   return parsed.data;
+}
+
+/** Drift review is stored under a key outside the shared StorageKey union (src/shared is out of scope for this change). */
+const driftReviewKey = (shiftId: string): StorageKey => `drift-review:${shiftId}` as unknown as StorageKey;
+type DriftReview = NonNullable<z.infer<typeof StoredDriftReviewSchema>>;
+async function loadDriftReview(deps: HandlerDeps, shiftId: string): Promise<DriftReview | undefined> {
+  return (await readOptional(deps, driftReviewKey(shiftId), StoredDriftReviewSchema, 'load-drift-review')) ?? undefined;
+}
+/** Forge Storage has no delete in StorageAdapter; a cleared review is stored as null and read back as absent. */
+async function clearDriftReview(deps: HandlerDeps, shiftId: string, step: string): Promise<void> {
+  await writeKey(deps, driftReviewKey(shiftId), null, step);
+}
+
+/** Sensor upper limit of the asset: the latest heartbeat that carries one (same source loadCleanBaseline uses). */
+function latestSensorLimit(heartbeats: readonly HeartbeatRecord[], assetId: string): number | null {
+  const sorted = heartbeats.filter((r) => r.assetId === assetId && r.sensorUpperLimit !== null).sort((a, b) => (a.dateIso < b.dateIso ? -1 : a.dateIso > b.dateIso ? 1 : 0));
+  return sorted[sorted.length - 1]?.sensorUpperLimit ?? null;
+}
+/** Live steps whose sensor reading is above the safe limit. */
+function liveSensorBreaches(shift: ShiftRecord, limit: number | null): string[] {
+  if (limit === null) return [];
+  return shift.steps.filter((s) => s.sensorValue !== null && s.sensorValue > limit).map((s) => `Live sensor breach: step ${s.stepId} reading ${s.sensorValue} exceeds safe limit ${limit}`);
+}
+/**
+ * Today's live heartbeat synthesized from the active shift (late minutes, overdue unsigned steps, peak sensor reading), so C1 sees live faults.
+ * Returns the stored history unchanged when nothing has been signed or read yet. Replaces any same-date entry of the asset in the copy only; storage is never touched.
+ */
+function withLiveHeartbeat(heartbeats: readonly HeartbeatRecord[], shift: ShiftRecord, nowIso: string): HeartbeatRecord[] {
+  const live = shift.steps.some((s) => s.completedAtIso !== null || s.sensorValue !== null);
+  if (!live) return [...heartbeats];
+  const nowMs = Date.parse(nowIso);
+  const lateMinutes = shift.steps.reduce((max, s) => (s.completedAtIso === null ? max : Math.max(max, Math.floor((Date.parse(s.completedAtIso) - Date.parse(s.scheduledAtIso)) / 60_000))), 0);
+  const missingStepIds = shift.steps.filter((s) => s.completedAtIso === null && Date.parse(s.scheduledAtIso) < nowMs).map((s) => s.stepId);
+  const readings = shift.steps.flatMap((s) => (s.sensorValue === null ? [] : [s.sensorValue]));
+  const dateIso = utcDate(nowIso);
+  const entry = HeartbeatRecordSchema.parse({
+    dateIso,
+    shiftId: shift.shiftId,
+    assetId: shift.assetId,
+    lateMinutes,
+    missingStepIds,
+    maxSensorReading: readings.length === 0 ? null : Math.max(...readings),
+    sensorUpperLimit: latestSensorLimit(heartbeats, shift.assetId),
+    activeWaiverCount: 0,
+    auditStatus: missingStepIds.length > 0 ? 'EXCEPTION' : 'OK',
+  });
+  return [...heartbeats.filter((r) => !(r.assetId === shift.assetId && r.dateIso === dateIso)), entry];
+}
+/** Applies the live sensor breach (always FAIL) or a stored supervisor drift review (WARN/FAIL -> PASS) to the DRIFT check, then recomputes the overall status. */
+function applyDriftOverrides(report: ReadinessReport, breaches: readonly string[], review: DriftReview | undefined): ReadinessReport {
+  const drift = report.checks.find((c) => c.code === 'DRIFT');
+  if (drift === undefined) return report;
+  let next: ReadinessCheck = drift;
+  if (breaches.length > 0) {
+    next = { code: 'DRIFT', status: 'FAIL', summary: drift.status === 'PASS' ? breaches.join('; ') : `${breaches.join('; ')}; ${drift.summary}` };
+  } else if (review !== undefined && drift.status !== 'PASS') {
+    next = { code: 'DRIFT', status: 'PASS', summary: `Drift reviewed & cleared by ${review.reviewerId}: ${review.reason}` };
+  }
+  if (next === drift) return report;
+  const checks = report.checks.map((c) => (c.code === 'DRIFT' ? next : c));
+  const status = checks.some((c) => c.status === 'FAIL') ? 'HOLD' : checks.some((c) => c.status === 'WARN') ? 'REVIEW_REQUIRED' : 'PASS';
+  return ReadinessReportSchema.parse({ ...report, checks, status });
+}
+
+/**
+ * Supervisor Drift Sign-Off: records an auditable human review that clears a historical drift WARN/FAIL for one shift.
+ * Refused while a live sensor reading is above the limit (that must be re-verified in the Shift Checklist). Historical heartbeats are never touched.
+ * IN: deps: HandlerDeps; payload: unknown ({ shiftId, reviewerId: non-blank, reason: >= 10 chars }, no extra keys).
+ * OUT: the refreshed ReadinessReport (stored review: `drift-review:<shiftId>`).
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); ('C8', 'load-shift', 'SHIFT_NOT_FOUND');
+ *             ('C8', 'acknowledge-drift', 'LIVE_SENSOR_BREACH'); everything runReadinessCheck can throw.
+ */
+export async function acknowledgeDriftHold(deps: HandlerDeps, payload?: unknown): Promise<ReadinessReport> {
+  const { shiftId, reviewerId, reason } = parsePayload(DriftReviewPayloadSchema, payload);
+  const shift = await loadShift(deps, shiftId);
+  const breaches = liveSensorBreaches(shift, latestSensorLimit(await loadHeartbeats(deps, shift.assetId), shift.assetId));
+  if (breaches.length > 0) {
+    throw c8Error('acknowledge-drift', 'LIVE_SENSOR_BREACH', `${breaches.join('; ')}. Re-verify the step in the Shift Checklist before a drift review.`);
+  }
+  await writeKey(deps, driftReviewKey(shiftId), { shiftId, reviewerId: reviewerId.trim(), reason: reason.trim(), reviewedAtIso: deps.clock.nowIso() }, 'acknowledge-drift');
+  logger.info('acknowledge-drift', 'drift review recorded', { shiftId, reviewerId });
+  return runReadinessCheck(deps, { shiftId, assetId: shift.assetId });
 }
 
 /**
@@ -184,6 +273,7 @@ export async function loadDemoPreset(deps: HandlerDeps, payload?: unknown): Prom
   await writeKey(deps, shiftKey(preset.activeShift.shiftId), preset.activeShift, 'activate-preset');
   // Clean slate for judges: waivers from an earlier run of this shift must not survive a preset reload.
   await writeKey(deps, waiversKey(preset.activeShift.shiftId), [], 'activate-preset');
+  await clearDriftReview(deps, preset.activeShift.shiftId, 'activate-preset');
   await writeKey(deps, sopFallbackKey(preset.sop.sopId), preset.sop, 'activate-preset');
   for (const asset of preset.assets) {
     await writeKey(deps, assetFallbackKey(asset.assetId), asset, 'activate-preset');
@@ -219,6 +309,7 @@ export async function injectSimulatedEvent(deps: HandlerDeps, payload?: unknown)
   await writeKey(deps, presetActiveKey(), next, 'apply-event');
   await writeKey(deps, shiftKey(next.activeShift.shiftId), next.activeShift, 'apply-event');
   await writeKey(deps, sopFallbackKey(next.sop.sopId), next.sop, 'apply-event');
+  await clearDriftReview(deps, next.activeShift.shiftId, 'apply-event');
   logger.info('apply-event', 'simulated event applied', { type: event.type, shiftId: event.shiftId });
   return dashboardStateFor(deps, next);
 }
@@ -282,6 +373,7 @@ export async function loadCleanBaseline(deps: HandlerDeps, payload?: unknown): P
   await writeKey(deps, presetActiveKey(), preset, 'clean-baseline');
   await writeKey(deps, shiftKey(shiftId), preset.activeShift, 'clean-baseline');
   await writeKey(deps, waiversKey(shiftId), [], 'clean-baseline');
+  await clearDriftReview(deps, shiftId, 'clean-baseline');
   await writeKey(deps, heartbeatsKey(assetId), heartbeats, 'clean-baseline');
   for (const asset of preset.assets) {
     await writeKey(deps, assetFallbackKey(asset.assetId), asset, 'clean-baseline');

@@ -270,3 +270,9 @@ th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #ebeef4; f
 .step-name { font-size: 0.8rem; font-weight: 600; }
 .adopt-sop { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 14px; margin-bottom: 12px; background: var(--amber-bg); border: 1px solid #e0b34a; border-radius: 10px; font-size: 0.88rem; }
 .adopt-sop .btn-primary { margin-left: auto; }
+
+.tag-over { background: #d92d20; color: #fff; }
+.reverify { margin-top: 6px; align-self: flex-start; }
+.drift-review { display: grid; gap: 6px; margin-top: 8px; }
+.drift-review input { font: inherit; padding: 6px 8px; border: 1px solid #b7c2d6; border-radius: 6px; min-width: 0; }
+.drift-hint { margin: 8px 0 0; font-size: 0.82rem; font-weight: 600; color: #8a1c13; }

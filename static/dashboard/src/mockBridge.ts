@@ -8,6 +8,7 @@ import chemicalSeed from '../../../seed/chemical.json';
 import explosivesSeed from '../../../seed/explosives.json';
 import nuclearSeed from '../../../seed/nuclear.json';
 import {
+  acknowledgeDriftHold,
   acknowledgeLatestSop,
   approveWaiver,
   checkWorkflowGate,
@@ -159,6 +160,8 @@ function handle(deps: HandlerDeps, name: ResolverName, payload: unknown): Promis
       return checkWorkflowGate(deps, payload);
     case 'acknowledgeLatestSop':
       return acknowledgeLatestSop(deps, payload);
+    case 'acknowledgeDriftHold':
+      return acknowledgeDriftHold(deps, payload);
     case 'syncSopToConfluence':
       return syncSop(deps);
   }

@@ -36,12 +36,14 @@ interface Props {
   /** Resolves to an error message, or null on success. */
   onRequest: (stepId: string, reason: string, actor: WaiverActor) => Promise<string | null>;
   onApprove: (waiverId: string, durationMinutes: number, actor: WaiverActor) => Promise<string | null>;
+  /** Reports the currently selected actor id (null while the live Jira identity is unavailable), so other panels can attribute their sign-offs. */
+  onActorChange?: (actorId: string | null) => void;
 }
 
 const stamp = (iso: string | null): string => (iso === null ? 'Set on approval' : `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`);
 
 /** C4 gate strip plus the C5 waiver workflow. All allow/deny decisions come from the resolvers, never from this file. */
-export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRequest, onApprove }: Props) {
+export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRequest, onApprove, onActorChange }: Props) {
   const [actorId, setActorId] = useState(DEMO_ACTORS[0]!.id);
   const [stepId, setStepId] = useState('');
   const [reason, setReason] = useState('');
@@ -65,6 +67,10 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
         : { mode, id: live.accountId, label: live.displayName, roles: live.isSafetyOfficer ? ['SAFETY_OFFICER'] : [] }
       : { mode, ...demoActor };
 
+  const actorIdForReport = actor?.id ?? null;
+  useEffect(() => {
+    onActorChange?.(actorIdForReport);
+  }, [actorIdForReport, onActorChange]);
   useEffect(() => {
     if (mode !== 'LIVE_JIRA') return;
     let cancelled = false;
