@@ -303,6 +303,24 @@ describe('dashboard (mock mode)', () => {
     expect(await screen.findByText('Prompt copied')).toBeInTheDocument();
   });
 
+  it('opens the SafeRange agent in Rovo with the prompt when the Ask SafeRange in Rovo button is clicked', async () => {
+    const user = userEvent.setup();
+    const open = vi.spyOn(bridge, 'openRovoAgent').mockResolvedValue(true);
+    render(<App />);
+    await ready();
+    await user.click(screen.getByRole('button', { name: 'Ask SafeRange in Rovo' }));
+    expect(open).toHaveBeenCalledWith('Brief me on Water Distillation Trainer Run 107 (CHEM-107) before handover.');
+    expect(screen.queryByText(/Copied prompt/)).not.toBeInTheDocument();
+  });
+  it('copies the prompt and shows the inline fallback when Rovo cannot be opened (mock mode)', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    await user.click(screen.getByRole('button', { name: 'Ask SafeRange in Rovo' }));
+    expect(await screen.findByText(/Copied prompt \u2014 click Ask Rovo in the top-right bar/)).toBeInTheDocument();
+    expect(await navigator.clipboard.readText()).toBe('Brief me on Water Distillation Trainer Run 107 (CHEM-107) before handover.');
+    await expect(bridge.openRovoAgent('x')).resolves.toBe(false);
+  });
   it('answers every resolver for every preset, including the typed logStepCheck', async () => {
     for (const preset of PRESETS) {
       const loaded = await bridge.invoke('loadDemoPreset', { presetId: preset.id });
@@ -459,6 +477,9 @@ describe('Workflow Gate & Time-Limited Waivers', () => {
   it('maps Atlassian Cloud wiki/browse URLs to relative router paths and other https URLs to full URLs', () => {
     expect(bridge.routerTarget('https://acme.atlassian.net/wiki/spaces/SR/pages/1?a=1#h')).toBe('/wiki/spaces/SR/pages/1?a=1#h');
     expect(bridge.routerTarget('https://acme.atlassian.net/browse/X-1')).toBe('/browse/X-1');
+    // Forge-built links may carry the api.atlassian.com gateway host; /browse/ must still become a relative path.
+    expect(bridge.routerTarget('https://api.atlassian.com/browse/MNT-7')).toBe('/browse/MNT-7');
+    expect(bridge.routerTarget('https://api.atlassian.com/other/x')).toBe('https://api.atlassian.com/other/x');
     expect(bridge.routerTarget('https://example.com/a')).toBe('https://example.com/a');
     expect(bridge.routerTarget('http://example.com/a')).toBeNull();
   });

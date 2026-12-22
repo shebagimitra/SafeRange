@@ -180,6 +180,8 @@ export async function loadDemoPreset(deps: HandlerDeps, payload?: unknown): Prom
   const preset = parseIndustryPreset(raw);
   await writeKey(deps, presetActiveKey(), preset, 'activate-preset');
   await writeKey(deps, shiftKey(preset.activeShift.shiftId), preset.activeShift, 'activate-preset');
+  // Clean slate for judges: waivers from an earlier run of this shift must not survive a preset reload.
+  await writeKey(deps, waiversKey(preset.activeShift.shiftId), [], 'activate-preset');
   await writeKey(deps, sopFallbackKey(preset.sop.sopId), preset.sop, 'activate-preset');
   for (const asset of preset.assets) {
     await writeKey(deps, assetFallbackKey(asset.assetId), asset, 'activate-preset');
@@ -317,19 +319,34 @@ export async function acknowledgeLatestSop(deps: HandlerDeps, payload?: unknown)
   const preset = await loadActivePreset(deps);
   const shift = await loadShift(deps, shiftId);
   const sop = await loadSop(deps, shift.sopId);
-  const parsed = ShiftRecordSchema.safeParse({ ...shift, sopVersionUsed: sop.latestApprovedVersion });
+  // Revised step deadlines of the adopted version (e.g. C2 08:30 -> 08:20 in v2.1), from the seed when the loader offers them.
+  const loadDeadlines = deps.seeds.loadStepDeadlines?.bind(deps.seeds);
+  const deadlines =
+    loadDeadlines !== undefined && shift.sopId === preset.sop.sopId
+      ? await callUpstream('load-preset', `step deadlines ${preset.presetId} ${sop.latestApprovedVersion}`, () => loadDeadlines(preset.presetId, sop.latestApprovedVersion))
+      : undefined;
+  const parsed = ShiftRecordSchema.safeParse({ ...shift, sopVersionUsed: sop.latestApprovedVersion, steps: withDeadlines(shift.steps, deadlines) });
   if (!parsed.success) {
     throw c8Error('adopt-sop', 'SHIFT_INVALID', z.prettifyError(parsed.error), parsed.error);
   }
   await writeKey(deps, shiftKey(shiftId), parsed.data, 'adopt-sop');
   const isActive = preset.activeShift.shiftId === shiftId;
-  const nextPreset: IndustryPreset = isActive ? { ...preset, activeShift: { ...preset.activeShift, sopVersionUsed: sop.latestApprovedVersion } } : preset;
+  const nextPreset: IndustryPreset = isActive ? { ...preset, activeShift: { ...preset.activeShift, sopVersionUsed: sop.latestApprovedVersion, steps: withDeadlines(preset.activeShift.steps, deadlines) } } : preset;
   if (isActive) {
     await writeKey(deps, presetActiveKey(), nextPreset, 'adopt-sop');
   }
   logger.info('adopt-sop', 'latest SOP version adopted', { shiftId, sopId: sop.sopId, from: shift.sopVersionUsed, to: sop.latestApprovedVersion });
   return dashboardStateFor(deps, nextPreset);
-}async function dashboardStateFor(deps: HandlerDeps, preset: IndustryPreset): Promise<DashboardState> {
+}
+/** Moves each step's scheduledAtIso to the given UTC time of day on the step's own date; steps without a deadline entry are unchanged. */
+function withDeadlines<T extends { stepId: string; scheduledAtIso: string }>(steps: T[], deadlines: Readonly<Record<string, string>> | undefined): T[] {
+  if (deadlines === undefined) return steps;
+  return steps.map((step) => {
+    const time = Object.hasOwn(deadlines, step.stepId) ? deadlines[step.stepId] : undefined;
+    return time === undefined ? step : { ...step, scheduledAtIso: `${step.scheduledAtIso.slice(0, 10)}T${time}Z` };
+  });
+}
+async function dashboardStateFor(deps: HandlerDeps, preset: IndustryPreset): Promise<DashboardState> {
   // `shift:<id>` is the single source of truth for the live checklist; preset.activeShift is only the seed snapshot.
   const liveShift = await readOptional(deps, shiftKey(preset.activeShift.shiftId), ShiftRecordSchema, 'load-shift');
   const lastReadiness = await readOptional(deps, readinessKey(preset.activeShift.shiftId), ReadinessReportSchema, 'load-readiness');

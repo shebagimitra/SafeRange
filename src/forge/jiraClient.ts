@@ -69,6 +69,57 @@ const SAFE_ASSET_ID = /^[A-Za-z0-9_-]+$/;
 const SearchSchema = z.object({
   issues: z.array(z.object({ key: z.string().min(1), self: z.url({ protocol: /^https$/ }), fields: z.object({ summary: z.string() }) })),
 });
+const ServerInfoSchema = z.object({ baseUrl: z.url({ protocol: /^https$/ }) });
+const API_GATEWAY_ORIGIN = 'https://api.atlassian.com';
+let cachedSiteBaseUrl: string | undefined;
+/**
+ * The Jira site's public base URL (e.g. https://one-atlas-v0e2n.atlassian.net) from GET /rest/api/3/serverInfo, cached per runtime instance.
+ * Inside Forge, an issue's `self` points at https://api.atlassian.com, whose /browse/<key> links 404.
+ * IN: none.
+ * OUT: the base URL without a trailing slash; https://api.atlassian.com (after a WARN log, not cached) when /serverInfo fails or is malformed.
+ * FAILS-WITH: never throws.
+ */
+export async function fetchJiraSiteBaseUrl(): Promise<string> {
+  if (cachedSiteBaseUrl !== undefined) return cachedSiteBaseUrl;
+  // allSettled keeps the documented "never throws" contract without a swallowing catch: the failure is logged and the fallback used.
+  const [settled] = await Promise.allSettled([requestSiteBaseUrl()]);
+  if (settled.status === 'fulfilled') {
+    cachedSiteBaseUrl = settled.value;
+    return settled.value;
+  }
+  const reason: unknown = settled.reason;
+  logger.warn('jira-maintenance', 'Jira /serverInfo unavailable; issue links fall back to api.atlassian.com', { error: reason instanceof Error ? reason.message : String(reason) });
+  return API_GATEWAY_ORIGIN;
+}
+async function requestSiteBaseUrl(): Promise<string> {
+  let ok: boolean;
+  let status: number;
+  let body: unknown;
+  try {
+    const response = await asApp().requestJira(route`/rest/api/3/serverInfo`, { headers: { Accept: 'application/json' } });
+    ({ ok, status } = response);
+    body = ok ? await response.json() : undefined;
+  } catch (error) {
+    throw new SafeRangeError('C8', 'jira-maintenance', 'JIRA_SERVERINFO_FAILED', `Jira /serverInfo request failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+  if (!ok) {
+    throw new SafeRangeError('C8', 'jira-maintenance', 'JIRA_SERVERINFO_FAILED', `Jira /serverInfo returned HTTP ${status}`, {});
+  }
+  const parsed = ServerInfoSchema.safeParse(body);
+  if (!parsed.success) {
+    throw new SafeRangeError('C8', 'jira-maintenance', 'JIRA_SERVERINFO_FAILED', 'Jira /serverInfo response is malformed', { cause: parsed.error });
+  }
+  return parsed.data.baseUrl.replace(/\/+$/, '');
+}
+/**
+ * Test helper: forget the cached site base URL.
+ * IN: none.
+ * OUT: void.
+ * FAILS-WITH: never throws.
+ */
+export function resetJiraSiteBaseUrlCache(): void {
+  cachedSiteBaseUrl = undefined;
+}
 export interface MaintenanceIssue {
   readonly key: string;
   readonly summary: string;
@@ -110,5 +161,6 @@ export async function fetchOpenMaintenanceIssues(assetId: string): Promise<Maint
   if (parsed.data.issues.length === 0) {
     logger.warn('jira-maintenance', 'no open Jira issues mention this asset; using Forge Storage fallback', { assetId });
   }
-  return parsed.data.issues.map((issue) => ({ key: issue.key, summary: issue.fields.summary, url: `${new URL(issue.self).origin}/browse/${issue.key}` }));
+  const siteBaseUrl = await fetchJiraSiteBaseUrl();
+  return parsed.data.issues.map((issue) => ({ key: issue.key, summary: issue.fields.summary, url: `${siteBaseUrl}/browse/${issue.key}` }));
 }

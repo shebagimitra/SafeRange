@@ -71,6 +71,8 @@ export interface IdGenerator {
 /** Loads raw (unvalidated) demo preset JSON by id. Seed files are [VERIFY #5]; handlers validate via C7. */
 export interface SeedLoader {
   loadPreset(presetId: string): Promise<unknown>;
+  /** Optional: sign-off time of day (HH:MM:SS, UTC) of every SOP step for one SOP version, e.g. { C2: '08:20:00' } for v2.1. Used when a supervisor adopts a revised SOP. */
+  loadStepDeadlines?(presetId: string, sopVersion: string): Promise<Readonly<Record<string, string>> | undefined>;
 }
 
 /** Everything a C8 handler needs, injected so handlers run offline. */

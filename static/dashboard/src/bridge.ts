@@ -23,7 +23,7 @@ export async function invoke<N extends ResolverName>(
   return result as ResolverMap[N]['res'];
 }
 
-/** Cloud URL to pass to router.open: relative path for *.atlassian.net /wiki/ or /browse/ links, else the full https URL. */
+/** Cloud URL to pass to router.open: relative path for /browse/ links on any host (Forge-built links may carry api.atlassian.com) and for *.atlassian.net /wiki/ links, else the full https URL. */
 export function routerTarget(url: string): string | null {
   let parsed: URL;
   try {
@@ -33,7 +33,7 @@ export function routerTarget(url: string): string | null {
   }
   if (parsed.protocol !== 'https:') return null;
   const isCloud = parsed.hostname.endsWith('.atlassian.net');
-  if (isCloud && (parsed.pathname.startsWith('/wiki/') || parsed.pathname.startsWith('/browse/'))) {
+  if (parsed.pathname.startsWith('/browse/') || (isCloud && parsed.pathname.startsWith('/wiki/'))) {
     return `${parsed.pathname}${parsed.search}${parsed.hash}`;
   }
   return parsed.href;
@@ -54,4 +54,21 @@ export async function openLink(url: string): Promise<void> {
     }
   }
   window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+/**
+ * Opens the Rovo chat with the SafeRange agent and a prefilled prompt (Forge only).
+ * Resolves true when Rovo opened; false in mock mode, outside Forge, or when Rovo is disabled or throws, so the UI can show a manual fallback.
+ */
+export async function openRovoAgent(prompt: string): Promise<boolean> {
+  if (MOCK_MODE) return false;
+  try {
+    const { rovo } = await import('@forge/bridge');
+    if (typeof rovo?.isEnabled !== 'function' || typeof rovo.open !== 'function') return false;
+    if (!(await rovo.isEnabled())) return false;
+    await rovo.open({ type: 'forge', agentName: 'SafeRange Shift Reporter', agentKey: 'saferange-safety-advisor', prompt });
+    return true;
+  } catch {
+    return false;
+  }
 }

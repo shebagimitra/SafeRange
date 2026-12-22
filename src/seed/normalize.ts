@@ -210,6 +210,23 @@ export function createSeedLoader(sources: Readonly<Record<PresetId, unknown>>): 
       }
       return preset;
     },
+    // Same async-rejection contract as loadPreset. Steps with no deadline for the version are left out.
+    loadStepDeadlines: async (presetId: string, sopVersion: string): Promise<Record<string, string>> => {
+      const known = PresetIdSchema.safeParse(presetId);
+      if (!known.success) {
+        throw fail('load-preset', 'PRESET_ID_UNKNOWN', `unknown presetId "${presetId}"`, known.error);
+      }
+      const parsed = RawSeedSchema.safeParse(sources[known.data]);
+      if (!parsed.success) {
+        throw fail('validate-raw', 'RAW_SEED_INVALID', z.prettifyError(parsed.error), parsed.error);
+      }
+      const out: Record<string, string> = {};
+      for (const step of parsed.data.sop.steps) {
+        const deadline = Object.hasOwn(step.signoffDeadlineByVersion, sopVersion) ? step.signoffDeadlineByVersion[sopVersion] : undefined;
+        if (deadline !== undefined) out[step.stepId] = deadline;
+      }
+      return out;
+    },
   };
 }
 

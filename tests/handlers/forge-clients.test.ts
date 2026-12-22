@@ -32,7 +32,7 @@ import {
   renderDailyReportStorage,
   renderSopStorage,
 } from '../../src/forge/confluenceClient';
-import { fetchCurrentJiraActor, fetchOpenMaintenanceIssues } from '../../src/forge/jiraClient';
+import { fetchCurrentJiraActor, fetchJiraSiteBaseUrl, fetchOpenMaintenanceIssues, resetJiraSiteBaseUrlCache } from '../../src/forge/jiraClient';
 import { createAtlassianClients, syncActiveSopToConfluence, createHandlerDeps } from '../../src/forge/runtime';
 
 const reply = (body: unknown, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
@@ -46,6 +46,7 @@ function jiraActor(groups: string[]) {
 }
 
 beforeEach(() => {
+  resetJiraSiteBaseUrlCache();
   mocks.store.clear();
   mocks.requestJira.mockReset();
   mocks.requestConfluence.mockReset();
@@ -291,12 +292,54 @@ describe('LIVE_JIRA actor mode in src/index.ts', () => {
 const ISSUE = { key: 'MNT-7', self: 'https://acme.atlassian.net/rest/api/3/issue/10007', fields: { summary: 'Replace pump seal' } };
 const SOP = { sopId: 'CHEM-SOP-01', title: 'Distillation Startup', latestApprovedVersion: 'v2.1', requiredStepIds: ['C1', 'C2'], changedStepIds: ['C2'] };
 
+const SITE = 'https://one-atlas-v0e2n.atlassian.net';
+/** Routes Jira calls: /serverInfo answers `serverInfo`, everything else answers `search`. */
+function routeJira(search: unknown, serverInfo: unknown = reply({ baseUrl: SITE })) {
+  mocks.requestJira.mockImplementation(async (url: string) => (url === '/rest/api/3/serverInfo' ? serverInfo : search));
+}
+describe('fetchJiraSiteBaseUrl', () => {
+  it('reads baseUrl from /rest/api/3/serverInfo, strips a trailing slash and caches it', async () => {
+    mocks.requestJira.mockResolvedValue(reply({ baseUrl: `${SITE}/` }));
+    await expect(fetchJiraSiteBaseUrl()).resolves.toBe(SITE);
+    await expect(fetchJiraSiteBaseUrl()).resolves.toBe(SITE);
+    expect(mocks.requestJira).toHaveBeenCalledTimes(1);
+    expect(mocks.requestJira.mock.calls[0]?.[0]).toBe('/rest/api/3/serverInfo');
+  });
+  it.each([
+    ['HTTP 403', reply({}, 403)],
+    ['a malformed body', reply({ nope: true })],
+  ])('logs a WARN and falls back to https://api.atlassian.com on %s (not cached)', async (_label, response) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    mocks.requestJira.mockResolvedValue(response);
+    await expect(fetchJiraSiteBaseUrl()).resolves.toBe('https://api.atlassian.com');
+    expect(warn).toHaveBeenCalledTimes(1);
+    mocks.requestJira.mockResolvedValue(reply({ baseUrl: SITE }));
+    await expect(fetchJiraSiteBaseUrl()).resolves.toBe(SITE);
+    warn.mockRestore();
+  });
+  it('logs a WARN and falls back when the request throws', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    mocks.requestJira.mockRejectedValue(new Error('network down'));
+    await expect(fetchJiraSiteBaseUrl()).resolves.toBe('https://api.atlassian.com');
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+});
 describe('fetchOpenMaintenanceIssues', () => {
-  it('queries open issues for the asset and builds https browse URLs from the issue self origin', async () => {
-    mocks.requestJira.mockResolvedValue(reply({ issues: [ISSUE] }));
-    await expect(fetchOpenMaintenanceIssues('CHEM-SKID-01')).resolves.toEqual([
-      { key: 'MNT-7', summary: 'Replace pump seal', url: 'https://acme.atlassian.net/browse/MNT-7' },
-    ]);
+  it('builds browse URLs from the site baseUrl, not from the api.atlassian.com issue self origin', async () => {
+    routeJira(reply({ issues: [{ ...ISSUE, self: 'https://api.atlassian.com/ex/jira/cloud-id/rest/api/3/issue/10007' }] }));
+    await expect(fetchOpenMaintenanceIssues('CHEM-SKID-01')).resolves.toEqual([{ key: 'MNT-7', summary: 'Replace pump seal', url: `${SITE}/browse/MNT-7` }]);
+  });
+  it('falls back to https://api.atlassian.com after a WARN when /serverInfo fails', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    routeJira(reply({ issues: [ISSUE] }), reply({}, 500));
+    await expect(fetchOpenMaintenanceIssues('CHEM-SKID-01')).resolves.toEqual([{ key: 'MNT-7', summary: 'Replace pump seal', url: 'https://api.atlassian.com/browse/MNT-7' }]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+  it('queries open issues for the asset', async () => {
+    routeJira(reply({ issues: [ISSUE] }));
+    await fetchOpenMaintenanceIssues('CHEM-SKID-01');
     const [url] = mocks.requestJira.mock.calls[0] as [string];
     expect(url.startsWith('/rest/api/3/search/jql?jql=')).toBe(true);
     expect(decodeURIComponent(url)).toContain('statusCategory != Done AND text ~ "CHEM-SKID-01"');
@@ -315,7 +358,7 @@ describe('fetchOpenMaintenanceIssues', () => {
     ['a malformed body', reply({ nope: true })],
   ])('logs a WARN and returns [] on %s', async (_label, response) => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    mocks.requestJira.mockResolvedValue(response);
+    routeJira(response);
     await expect(fetchOpenMaintenanceIssues('CHEM-SKID-01')).resolves.toEqual([]);
     expect(warn).toHaveBeenCalledTimes(1);
     expect(String(warn.mock.calls[0]?.[0])).toMatch(/"level":"warn".*"component":"C8"/);
@@ -445,7 +488,7 @@ describe('runtime live TWG / asset / SOP overlay', () => {
 
   it('getTwgLinks combines live Jira issues and the live SOP page (demo links of other types are kept)', async () => {
     await activate();
-    mocks.requestJira.mockResolvedValue(reply({ issues: [ISSUE] }));
+    routeJira(reply({ issues: [ISSUE] }), reply({ baseUrl: 'https://acme.atlassian.net' }));
     liveConfluence();
     const links = await createAtlassianClients().getTwgLinks(ASSET);
     expect(links).toEqual(

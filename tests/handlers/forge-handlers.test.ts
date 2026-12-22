@@ -45,6 +45,10 @@ import {
   type StorageKey,
 } from '../../src/shared/atlassian-clients';
 import { SafeRangeError } from '../../src/shared/errors';
+import { createSeedLoader } from '../../src/seed/normalize';
+import chemicalSeed from '../../seed/chemical.json';
+import nuclearSeed from '../../seed/nuclear.json';
+import explosivesSeed from '../../seed/explosives.json';
 import presetFixture from '../fixtures/preset.fixture.json';
 import eventsFixture from '../fixtures/simulated-events.fixture.json';
 import waiverFixture from '../fixtures/waiver.fixture.json';
@@ -295,6 +299,29 @@ describe('resolvers.acknowledgeLatestSop', () => {
     expect(ShiftRecordSchema.parse(noSop.store.get(shiftKey(SHIFT_ID))).sopVersionUsed).toBe(shift.sopVersionUsed);
   });
 });
+describe('resolvers.acknowledgeLatestSop revised deadlines (real seeds)', () => {
+  const seeds = createSeedLoader({ chemical: chemicalSeed, nuclear: nuclearSeed, explosives: explosivesSeed });
+  const cases = [
+    { presetId: 'chemical', shiftId: 'CHEM-107', stepId: 'C2', before: '2026-12-21T08:30:00Z', after: '2026-12-21T08:20:00Z' },
+    { presetId: 'nuclear', shiftId: 'NUC-207', stepId: 'N2', before: '2026-12-21T07:30:00Z', after: '2026-12-21T07:20:00Z' },
+    { presetId: 'explosives', shiftId: 'ENG-307', stepId: 'E2', before: '2026-12-21T09:30:00Z', after: '2026-12-21T09:20:00Z' },
+  ] as const;
+  it.each(cases)('moves $stepId of $shiftId from $before to $after in shift:<id> and preset:active', async ({ presetId, shiftId, stepId, before, after }) => {
+    const env = makeEnv({ seedStorage: false });
+    Object.assign(env.deps.seeds, seeds);
+    const loaded = await loadDemoPreset(env.deps, { presetId });
+    env.clients.getSopMetadata.mockResolvedValue(structuredClone(loaded.preset.sop));
+    expect(loaded.preset.activeShift.steps.find((step) => step.stepId === stepId)?.scheduledAtIso).toBe(before);
+    const state = await acknowledgeLatestSop(env.deps, { shiftId });
+    const dueOf = (record: ShiftRecord): string | undefined => record.steps.find((step) => step.stepId === stepId)?.scheduledAtIso;
+    expect(dueOf(ShiftRecordSchema.parse(env.store.get(shiftKey(shiftId))))).toBe(after);
+    expect(dueOf((env.store.get(presetActiveKey()) as IndustryPreset).activeShift)).toBe(after);
+    expect(dueOf(state.preset.activeShift)).toBe(after);
+    // Steps whose deadline did not change keep it.
+    const unchanged = loaded.preset.activeShift.steps.filter((step) => step.stepId !== stepId);
+    expect(state.preset.activeShift.steps.filter((step) => step.stepId !== stepId)).toEqual(unchanged);
+  });
+});
 describe('resolvers.loadDemoPreset', () => {
   it('validates through C7, activates the preset, stores the shift, and returns DashboardState', async () => {
     const env = makeEnv({ seedStorage: false });
@@ -304,6 +331,13 @@ describe('resolvers.loadDemoPreset', () => {
     expect(env.store.get(shiftKey(SHIFT_ID))).toEqual(shift);
   });
 
+  it('clears waivers:<shiftId> of the loaded preset so a reload starts with a clean slate', async () => {
+    const env = makeEnv();
+    expect(env.store.get(waiversKey(SHIFT_ID))).toEqual([waiver]);
+    const state = await loadDemoPreset(env.deps, { presetId: 'chemical' });
+    expect(env.store.get(waiversKey(SHIFT_ID))).toEqual([]);
+    expect(state.waivers).toEqual([]);
+  });
   it('seeds heartbeats:<assetId> only when empty and never overwrites existing history', async () => {
     const fresh = makeEnv({ seedStorage: false });
     await loadDemoPreset(fresh.deps, { presetId: 'chemical' });
