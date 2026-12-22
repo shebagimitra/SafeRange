@@ -117,6 +117,38 @@ async function applyActorMode(payload: unknown, identity: (actor: CurrentJiraAct
   return { ...clean, ...identity(await fetchCurrentJiraActor()) };
 }
 
+/** Readable names of the demo preset steps (same wording as static/dashboard/src/util.ts). Display only; never used for pass/fail. */
+const DEFAULT_STEP_TITLES: Readonly<Record<string, string>> = {
+  C1: 'Confirm skid ID',
+  C2: 'Record jacket-water temperature',
+  C3: 'Record differential pressure',
+  C4: 'Review open exceptions & handover owner',
+  N1: 'Confirm bench ID & session',
+  N2: 'Record bench transmitter zero',
+  N3: 'Record room-temperature probe',
+  N4: 'Record owner of open exceptions',
+  E1: 'Match sample IDs to manifest',
+  E2: 'Record humidity logger reading',
+  E3: 'Record ambient temperature',
+  E4: 'Reconcile manifest & exception owner',
+};
+
+/**
+ * Step titles shown next to the step IDs on the published SOP page: the demo preset titles, overridden by the stored custom plant titles (custom:meta) while the custom scenario is active.
+ * IN: deps: HandlerDeps. OUT: Record of stepId to non-empty title.
+ * FAILS-WITH: never throws for malformed custom:meta (ignored); storage errors propagate from deps.storage.get.
+ */
+async function buildStepTitles(deps: HandlerDeps): Promise<Record<string, string>> {
+  const titles: Record<string, string> = { ...DEFAULT_STEP_TITLES };
+  const meta: unknown = await deps.storage.get('custom:meta');
+  if (isRecord(meta) && meta['isCustomActive'] === true && isRecord(meta['stepTitles'])) {
+    for (const [stepId, title] of Object.entries(meta['stepTitles'])) {
+      if (typeof title === 'string' && title.trim() !== '') titles[stepId] = title;
+    }
+  }
+  return titles;
+}
+
 const resolver = new Resolver();
 resolver.define('getDashboardState', () => getDashboardState(createHandlerDeps()));
 resolver.define('runReadinessCheck', ({ payload }: ResolverRequest) => runReadinessCheck(createHandlerDeps(), payload));
@@ -157,7 +189,10 @@ resolver.define('saveCustomScenario', ({ payload }: ResolverRequest) => saveCust
 resolver.define('getStagedDraft', () => getStagedDraft(createHandlerDeps()));
 resolver.define('dismissStagedDraft', () => dismissStagedDraft(createHandlerDeps()));
 resolver.define('loadCustomScenario', () => loadCustomScenario(createHandlerDeps()));
-resolver.define('syncSopToConfluence', () => syncActiveSopToConfluence(createHandlerDeps()));
+resolver.define('syncSopToConfluence', async () => {
+  const deps = createHandlerDeps();
+  return syncActiveSopToConfluence(deps, await buildStepTitles(deps));
+});
 resolver.define('checkWorkflowGate', ({ payload }: ResolverRequest) => checkWorkflowGate(createHandlerDeps(), payload));
 
 /** Dashboard resolver entrypoint (manifest function `resolver`). */

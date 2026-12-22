@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const store = vi.hoisted(() => new Map<string, unknown>());
+const postedPages = vi.hoisted(() => [] as { body: { value: string } }[]);
 vi.mock('@forge/kvs', () => ({
   kvs: {
     get: vi.fn(async (key: string) => store.get(key)),
@@ -24,7 +25,8 @@ vi.mock('@forge/api', () => ({
   asUser: () => ({ requestJira: vi.fn() }),
   asApp: () => ({
     requestJira: vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ issues: [] }) })),
-    requestConfluence: vi.fn(async (url: string) => {
+    requestConfluence: vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === 'POST' && init.body !== undefined) postedPages.push(JSON.parse(init.body) as { body: { value: string } });
       const body = url.includes('/pages?title=') || url.includes('/pages?status=current')
         ? { results: [] }
         : url.startsWith('/wiki/api/v2/spaces')
@@ -87,6 +89,7 @@ async function seedActivePreset(): Promise<void> {
 
 beforeEach(() => {
   store.clear();
+  postedPages.length = 0;
   vi.mocked(kvs.get).mockClear();
   vi.mocked(kvs.set).mockClear();
 });
@@ -153,7 +156,31 @@ describe('syncSopToConfluence resolver', () => {
     const links = store.get(`twg:${ASSET_ID}`) as { targetType: string; url: string }[];
     expect(links.find((link) => link.targetType === 'CONFLUENCE_SOP')?.url).toBe(result.url);
   });
-  it('fails with PRESET_NOT_FOUND when no preset is active', async () => {
+  it('publishes the demo preset step titles next to the step IDs', async () => {
+    await seedActivePreset();
+    await definition('syncSopToConfluence')({});
+    expect(postedPages[0]?.body.value).toContain('<li><strong>C1</strong> - Confirm skid ID</li>');
+  });
+  it('publishes the stored custom plant titles (XML-escaped) while the custom scenario is active, and not after switching away', async () => {
+    const custom = {
+      facilityName: 'Cold Storage Ammonia Plant', batchName: 'Freezer Hall Evening Shift', assetId: 'AMM-COMP-02', assetName: 'Ammonia Compressor 02',
+      sensorName: 'Discharge pressure (psi)', sensorUpperLimit: 250, sopId: 'AMM-SOP-01', sopTitle: 'Ammonia Compressor Shift Check',
+      sopVersionUsed: 'v1.0', sopLatestVersion: 'v1.0', baselineMode: 'CLEAN',
+      steps: [
+        { stepId: 'S1', title: 'Verify compressor isolation valves & <seals>', dueOffsetMinutes: 60 },
+        { stepId: 'S2', title: 'Record discharge pressure', dueOffsetMinutes: 120 },
+      ],
+    };
+    await definition('saveCustomScenario')({ payload: custom });
+    await definition('syncSopToConfluence')({});
+    const value = postedPages[0]?.body.value ?? '';
+    expect(value).toContain('<li><strong>S1</strong> - Verify compressor isolation valves &amp; &lt;seals&gt;</li>');
+    expect(value).toContain('<li><strong>S2</strong> - Record discharge pressure</li>');
+    expect(value).not.toContain('<seals>');
+    await definition('loadDemoPreset')({ payload: { presetId: 'chemical' } });
+    await definition('syncSopToConfluence')({});
+    expect(postedPages[1]?.body.value).not.toContain('Verify compressor isolation valves');
+  });  it('fails with PRESET_NOT_FOUND when no preset is active', async () => {
     await expect(definition('syncSopToConfluence')({})).rejects.toMatchObject({ code: 'PRESET_NOT_FOUND' });
   });
 });

@@ -367,32 +367,37 @@ function asciiTitle(text: string): string {
     .replace(/\s+/g, ' ')
     .trim();
 }
-function stepList(stepIds: readonly string[]): string {
-  return stepIds.length === 0 ? '<p>None</p>' : `<ul>${stepIds.map((id) => `<li>${escapeXml(id)}</li>`).join('')}</ul>`;
+/** One bullet: bold step ID plus an XML-escaped title after an ASCII hyphen when a non-empty title is known; the bare ID otherwise. */
+function stepItem(id: string, stepTitles?: Record<string, string>): string {
+  const title = stepTitles !== undefined && Object.hasOwn(stepTitles, id) ? stepTitles[id] : undefined;
+  return typeof title === 'string' && title !== '' ? `<li><strong>${escapeXml(id)}</strong> - ${escapeXml(title)}</li>` : `<li>${escapeXml(id)}</li>`;
+}
+function stepList(stepIds: readonly string[], stepTitles?: Record<string, string>): string {
+  return stepIds.length === 0 ? '<p>None</p>' : `<ul>${stepIds.map((id) => stepItem(id, stepTitles)).join('')}</ul>`;
 }
 /**
  * Render SOP metadata as Confluence Storage Format: governance notice, summary table (SOP ID, Latest Approved Version), Required Steps and Changed Steps lists.
  * All dynamic text is XML-escaped (& < > " ').
- * IN: sop: SopMetadata.
+ * IN: sop: SopMetadata; stepTitles (optional): stepId -> readable title, rendered as "<id> - <title>" when non-empty.
  * OUT: well-formed Storage Format XHTML string.
  * FAILS-WITH: never throws.
  */
-export function renderSopStorage(sop: SopMetadata): string {
+export function renderSopStorage(sop: SopMetadata, stepTitles?: Record<string, string>): string {
   return [
     `<ac:structured-macro ac:name="info"><ac:parameter ac:name="title">SOP governance</ac:parameter><ac:rich-text-body><p>${escapeXml(SOP_GOVERNANCE_NOTICE)}</p></ac:rich-text-body></ac:structured-macro>`,
     `<h2>SOP Summary</h2><table><tbody><tr><th>SOP ID</th><td>${escapeXml(sop.sopId)}</td></tr><tr><th>Title</th><td>${escapeXml(sop.title)}</td></tr><tr><th>Latest Approved Version</th><td>${escapeXml(sop.latestApprovedVersion)}</td></tr></tbody></table>`,
-    `<h2>Required Steps</h2>${stepList(sop.requiredStepIds)}`,
-    `<h2>Changed Steps</h2>${stepList(sop.changedStepIds)}`,
+    `<h2>Required Steps</h2>${stepList(sop.requiredStepIds, stepTitles)}`,
+    `<h2>Changed Steps</h2>${stepList(sop.changedStepIds, stepTitles)}`,
   ].join('\n');
 }
 /**
  * Create or update the Confluence page of a SOP (one page per SOP: an existing page whose title is the sopId or starts with "<sopId> -" is updated, including its title).
  * Title: "<sopId> - <title> (<latestApprovedVersion>)" in pure ASCII. Space choice as for the Daily Report.
- * IN: sop: SopMetadata.
+ * IN: sop: SopMetadata; stepTitles (optional): stepId -> readable title for the step lists.
  * OUT: { pageId, url, title }.
  * FAILS-WITH: SafeRangeError('C8', 'publish-sop', 'CONFLUENCE_PUBLISH_FAILED') on no spaces, non-2xx, malformed response, or a missing/non-https link.
  */
-export async function publishSopPageToConfluence(sop: SopMetadata): Promise<{ pageId: string; url: string; title: string }> {
+export async function publishSopPageToConfluence(sop: SopMetadata, stepTitles?: Record<string, string>): Promise<{ pageId: string; url: string; title: string }> {
   const space = await findTargetSpace('publish-sop');
   if (space === undefined) {
     throw publishFailed('no Confluence space is available to publish the SOP page', undefined, 'publish-sop');
@@ -400,6 +405,6 @@ export async function publishSopPageToConfluence(sop: SopMetadata): Promise<{ pa
   const title = asciiTitle(`${sop.sopId} - ${sop.title} (${sop.latestApprovedVersion})`);
   const pages = await requestJson('find existing SOP page', PagesSchema, () => asApp().requestConfluence(route`/wiki/api/v2/spaces/${space.id}/pages?status=current&limit=50`, GET_JSON), 'publish-sop');
   const existing = pages.results.find((page) => isSopTitle(page.title, sop.sopId));
-  const { pageId, url } = await upsertPage(space.id, title, renderSopStorage(sop), existing, 'publish-sop');
+  const { pageId, url } = await upsertPage(space.id, title, renderSopStorage(sop, stepTitles), existing, 'publish-sop');
   return { pageId, url, title };
 }

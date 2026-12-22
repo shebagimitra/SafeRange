@@ -514,7 +514,32 @@ describe('publishSopPageToConfluence', () => {
     mocks.requestConfluence.mockResolvedValueOnce(reply(SPACES)).mockResolvedValueOnce(reply({}, 403));
     await expect(publishSopPageToConfluence(SOP)).rejects.toThrow(/CONFLUENCE_PUBLISH_FAILED.*HTTP 403/);
   });
-  it('renders SOP id, version, required and changed steps, a governance notice, and escapes XML', () => {
+  it('renders step titles next to bold step IDs, XML-escaped, in Required and Changed Steps', () => {
+    const xhtml = renderSopStorage(
+      { ...SOP, changedStepIds: ['C2'] },
+      { C1: 'Verify compressor <valves> & "seals"', C2: 'Record jacket-water temperature' },
+    );
+    expect(xhtml).toContain('<h2>Required Steps</h2><ul><li><strong>C1</strong> - Verify compressor &lt;valves&gt; &amp; &quot;seals&quot;</li><li><strong>C2</strong> - Record jacket-water temperature</li></ul>');
+    expect(xhtml).toContain('<h2>Changed Steps</h2><ul><li><strong>C2</strong> - Record jacket-water temperature</li></ul>');
+    expect(xhtml).not.toContain('<valves>');
+  });
+  it('falls back to the bare step ID when a title is omitted, empty, or missing for that step', () => {
+    const bare = '<h2>Required Steps</h2><ul><li>C1</li><li>C2</li></ul>';
+    expect(renderSopStorage(SOP)).toContain(bare);
+    expect(renderSopStorage(SOP, {})).toContain(bare);
+    expect(renderSopStorage(SOP, { C1: '', C2: 'Other' })).toContain('<ul><li>C1</li><li><strong>C2</strong> - Other</li></ul>');
+    expect(renderSopStorage(SOP, { toString: 'x' })).toContain(bare);
+  });
+  it('sends the step titles in the published page body when passed to publishSopPageToConfluence', async () => {
+    mocks.requestConfluence
+      .mockResolvedValueOnce(reply(SPACES))
+      .mockResolvedValueOnce(reply({ results: [] }))
+      .mockResolvedValueOnce(reply({ id: '77', _links: LINKS }));
+    await publishSopPageToConfluence(SOP, { C1: 'Confirm skid ID' });
+    const [, init] = mocks.requestConfluence.mock.calls[2] as [string, { body: string }];
+    const value = (JSON.parse(init.body) as { body: { value: string } }).body.value;
+    expect(value).toContain('<li><strong>C1</strong> - Confirm skid ID</li><li>C2</li>');
+  });  it('renders SOP id, version, required and changed steps, a governance notice, and escapes XML', () => {
     const xhtml = renderSopStorage({ ...SOP, title: 'A & B', changedStepIds: [] });
     expect(xhtml).toContain('<th>SOP ID</th><td>CHEM-SOP-01</td>');
     expect(xhtml).toContain('<th>Latest Approved Version</th><td>v2.1</td>');

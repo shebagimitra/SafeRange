@@ -130,14 +130,14 @@ export async function liveSopMetadata(sopId: string): Promise<SopMetadata | null
 /**
  * One-click SOP sync: publish the active preset's SOP (KVS `sop:<sopId>`, else the preset snapshot) to Confluence, then point the
  * preset asset's CONFLUENCE_SOP link in KVS `twg:<assetId>` at the live page URL (appending the link when absent).
- * IN: deps: HandlerDeps.
+ * IN: deps: HandlerDeps; stepTitles (optional): stepId -> readable title shown next to the step IDs on the page.
  * OUT: { pageId, url, title }.
  * FAILS-WITH: SafeRangeError('C8', 'load-preset', 'PRESET_NOT_FOUND') without an active preset; SafeRangeError('C8', 'publish-sop', 'CONFLUENCE_PUBLISH_FAILED') on publish failure.
  */
-export async function syncActiveSopToConfluence(deps: HandlerDeps): Promise<{ pageId: string; url: string; title: string }> {
+export async function syncActiveSopToConfluence(deps: HandlerDeps, stepTitles?: Record<string, string>): Promise<{ pageId: string; url: string; title: string }> {
   const { preset } = await getDashboardState(deps);
   const sop = (await readValid(sopFallbackKey(preset.sop.sopId), SopMetadataSchema)) ?? preset.sop;
-  const published = await publishSopPageToConfluence(sop);
+  const published = await publishSopPageToConfluence(sop, stepTitles);
   const assetId = preset.activeShift.assetId;
   const links = (await readValid(twgFallbackKey(assetId), TwgLinkListSchema)) ?? [];
   const isSopLink = (link: TwgLink): boolean => link.targetType === 'CONFLUENCE_SOP' && link.targetId === sop.sopId;
