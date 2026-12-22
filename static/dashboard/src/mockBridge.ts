@@ -15,10 +15,12 @@ import {
   getDashboardState,
   injectSimulatedEvent,
   loadCleanBaseline,
+  loadCustomScenario,
   loadDemoPreset,
   logStepCheck,
   requestWaiver,
   runReadinessCheck,
+  saveCustomScenario,
   triggerHeartbeatAudit,
 } from '../../../src/handlers/resolvers';
 import type { AssetStatus } from '../../../src/contracts/asset';
@@ -68,6 +70,7 @@ function createDeps(): HandlerDeps {
     storage: {
       get: (key) => Promise.resolve(clone(store.get(key))),
       set: (key, value) => {
+        if (value === null || value === undefined) return Promise.reject(new TypeError(`refusing to store ${String(value)} at ${key}; use delete`));
         store.set(key, clone(value));
         return Promise.resolve();
       },
@@ -165,7 +168,11 @@ function handle(deps: HandlerDeps, name: ResolverName, payload: unknown): Promis
     case 'acknowledgeLatestSop':
       return acknowledgeLatestSop(deps, payload);
     case 'acknowledgeDriftHold':
-      return acknowledgeDriftHold(deps, payload);
+      return acknowledgeDriftHold(deps, withActor(payload, { reviewerId: MOCK_JIRA_ACTOR.accountId, reviewerRoles: ['SAFETY_OFFICER'] }));
+    case 'saveCustomScenario':
+      return saveCustomScenario(deps, payload);
+    case 'loadCustomScenario':
+      return loadCustomScenario(deps);
     case 'syncSopToConfluence':
       return syncSop(deps);
   }

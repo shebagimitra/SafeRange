@@ -21,6 +21,9 @@ export type AssetFallbackKey = `asset:${string}`;
 export type SopFallbackKey = `sop:${string}`;
 export type TwgFallbackKey = `twg:${string}`;
 export type DriftReviewKey = `drift-review:${string}`;
+/** The user's saved custom plant (never overwritten by demo presets) and its metadata (display names, custom-active flag, original input). */
+export type CustomPresetKey = 'preset:custom';
+export type CustomMetaKey = 'custom:meta';
 export type StorageKey =
   | PresetActiveKey
   | ShiftKey
@@ -30,11 +33,14 @@ export type StorageKey =
   | AssetFallbackKey
   | SopFallbackKey
   | TwgFallbackKey
-  | DriftReviewKey;
+  | DriftReviewKey
+  | CustomPresetKey
+  | CustomMetaKey;
 
 /** Minimal Forge Storage surface. `get` resolves undefined for an absent key; values are validated by the caller. */
 export interface StorageAdapter {
   get(key: StorageKey): Promise<unknown>;
+  /** `value` must never be null or undefined: live KVS rejects it (use delete). Test doubles throw on it. */
   set(key: StorageKey, value: unknown): Promise<void>;
   /** Remove a key. Never emulate deletion by writing null/undefined: live KVS rejects it. */
   delete(key: StorageKey): Promise<void>;
@@ -166,4 +172,24 @@ export function sopFallbackKey(sopId: string): SopFallbackKey {
  */
 export function twgFallbackKey(assetId: string): TwgFallbackKey {
   return `twg:${assetId}`;
+}
+
+/**
+ * Key of the saved custom plant preset.
+ * IN: none.
+ * OUT: 'preset:custom'.
+ * FAILS-WITH: never throws.
+ */
+export function customPresetKey(): CustomPresetKey {
+  return 'preset:custom';
+}
+
+/**
+ * Key of the custom plant metadata.
+ * IN: none.
+ * OUT: 'custom:meta'.
+ * FAILS-WITH: never throws.
+ */
+export function customMetaKey(): CustomMetaKey {
+  return 'custom:meta';
 }

@@ -11,6 +11,7 @@ vi.mock('@forge/kvs', () => ({
   kvs: {
     get: vi.fn(async (key: string) => mocks.store.get(key)),
     set: vi.fn(async (key: string, value: unknown) => {
+      if (value === null || value === undefined) throw new TypeError('KVS rejects null/undefined');
       mocks.store.set(key, value);
     }),
     delete: vi.fn(async (key: string) => {
@@ -290,6 +291,44 @@ describe('LIVE_JIRA actor mode in src/index.ts', () => {
       invoke('approveWaiver', { shiftId, waiverId, approverId: 'safety-officer-1', approverRoles: ['SAFETY_OFFICER'], durationMinutes: 15, actorMode: 'DEMO_ACTOR' }),
     ).resolves.toMatchObject({ status: 'APPROVED', approvedBy: 'safety-officer-1' });
     expect(mocks.requestJira).not.toHaveBeenCalled();
+  });
+
+  describe('acknowledgeDriftHold', () => {
+    const reason = 'Trend reviewed with the shift lead';
+    /** Jira answers the identity lookup with the given groups and an empty search for everything else; Confluence has no live SOP page. */
+    function jiraAs(groups: string[]): void {
+      mocks.requestJira.mockImplementation(async (url: string) => (url.includes('/myself') ? jiraActor(groups) : reply({ issues: [] })));
+      mocks.requestConfluence.mockResolvedValue(reply({ results: [] }));
+    }
+    async function seedShift(): Promise<string> {
+      const state = (await invoke('loadDemoPreset', { presetId: 'chemical' })) as { preset: { activeShift: { shiftId: string } } };
+      return state.preset.activeShift.shiftId;
+    }
+    it('ignores spoofed client reviewerRoles when the Jira user is not in safety-officers', async () => {
+      const shiftId = await seedShift();
+      jiraAs(['jira-users']);
+      await expect(invoke('acknowledgeDriftHold', { shiftId, reviewerId: 'spoofed-officer', reviewerRoles: ['SAFETY_OFFICER'], reason, actorMode: 'LIVE_JIRA' })).rejects.toThrow(/ROLE_REQUIRED/);
+      expect(mocks.store.has(`drift-review:${shiftId}`)).toBe(false);
+    });
+    it('uses the Jira accountId and group role for a real safety officer, ignoring client identity', async () => {
+      const shiftId = await seedShift();
+      jiraAs(['safety-officers']);
+      await expect(invoke('acknowledgeDriftHold', { shiftId, reviewerId: 'spoofed', reviewerRoles: [], reason, actorMode: 'LIVE_JIRA' })).resolves.toMatchObject({ humanActionRequired: true });
+      expect(mocks.store.get(`drift-review:${shiftId}`)).toMatchObject({ reviewerId: 'acc-1' });
+    });
+    it('fails loudly in LIVE_JIRA mode when the Jira lookup fails', async () => {
+      const shiftId = await seedShift();
+      mocks.requestJira.mockResolvedValue(reply({}, 500));
+      await expect(invoke('acknowledgeDriftHold', { shiftId, reviewerId: 'x', reviewerRoles: ['SAFETY_OFFICER'], reason, actorMode: 'LIVE_JIRA' })).rejects.toThrow(/JIRA_IDENTITY_FAILED/);
+    });
+    it('passes DEMO_ACTOR and omitted modes through without calling Jira', async () => {
+      const shiftId = await seedShift();
+      mocks.requestJira.mockImplementation(async () => reply({ issues: [] }));
+      mocks.requestConfluence.mockResolvedValue(reply({ results: [] }));
+      await expect(invoke('acknowledgeDriftHold', { shiftId, reviewerId: 'op-1', reviewerRoles: [], reason, actorMode: 'DEMO_ACTOR' })).rejects.toThrow(/ROLE_REQUIRED/);
+      await expect(invoke('acknowledgeDriftHold', { shiftId, reviewerId: 'so-1', reviewerRoles: ['SAFETY_OFFICER'], reason })).resolves.toMatchObject({ humanActionRequired: true });
+      expect(mocks.requestJira.mock.calls.some(([url]) => String(url).includes('/myself'))).toBe(false);
+    });
   });
 });
 const ISSUE = { key: 'MNT-7', self: 'https://acme.atlassian.net/rest/api/3/issue/10007', fields: { summary: 'Replace pump seal' } };

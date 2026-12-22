@@ -1,27 +1,8 @@
-import { useEffect, useState } from 'react';
-import { invoke, uiNowMs } from '../bridge';
-import type { ActorMode, CurrentActor, ShiftRecord, ValidationDecision, WaiverRecord } from '../types';
-import { errorMessage, friendlyError, isExpiredApproval, stepText } from '../util';
-
-export interface DemoActor {
-  id: string;
-  label: string;
-  roles: string[];
-  /** Small role pill shown next to the label. */
-  badge?: string;
-}
-
-/** Actor sent with a waiver call. In LIVE_JIRA mode the backend ignores id and roles and resolves the Jira user itself. */
-export interface WaiverActor extends DemoActor {
-  mode: ActorMode;
-}
-
-/** Demo personas, used only in Demo Actor Mode. */
-export const DEMO_ACTORS: DemoActor[] = [
-  { id: 'op-1', label: 'Line Operator', roles: [] },
-  { id: 'op-2', label: 'Operator 2', roles: [] },
-  { id: 'safety-officer-1', label: 'Safety Officer', roles: ['SAFETY_OFFICER'], badge: 'Approver' },
-];
+import { useState } from 'react';
+import { uiNowMs } from '../bridge';
+import type { ShiftRecord, ValidationDecision, WaiverRecord } from '../types';
+import { friendlyError, isExpiredApproval, stepText } from '../util';
+import type { ActiveActor } from './ActiveRoleBar';
 
 export const DURATIONS = [15, 60, 120, 240];
 export const MIN_REASON = 10;
@@ -34,72 +15,34 @@ interface Props {
   busy: boolean;
   onRecheck: () => void;
   /** Resolves to an error message, or null on success. */
-  onRequest: (stepId: string, reason: string, actor: WaiverActor) => Promise<string | null>;
-  onApprove: (waiverId: string, durationMinutes: number, actor: WaiverActor) => Promise<string | null>;
-  /** Reports the currently selected actor id (null while the live Jira identity is unavailable), so other panels can attribute their sign-offs. */
-  onActorChange?: (actorId: string | null) => void;
+  onRequest: (stepId: string, reason: string, actor: ActiveActor) => Promise<string | null>;
+  onApprove: (waiverId: string, durationMinutes: number, actor: ActiveActor) => Promise<string | null>;
+  /** Actor from the shared Active Role bar; null while the live Jira identity is unavailable. */
+  actor: ActiveActor | null;
+  /** Plain-English step titles of a custom plant, preferred over the demo labels. */
+  stepTitles?: Record<string, string> | undefined;
 }
 
 const stamp = (iso: string | null): string => (iso === null ? 'Set on approval' : `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`);
 
 /** C4 gate strip plus the C5 waiver workflow. All allow/deny decisions come from the resolvers, never from this file. */
-export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRequest, onApprove, onActorChange }: Props) {
-  const [actorId, setActorId] = useState(DEMO_ACTORS[0]!.id);
+export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRequest, onApprove, actor, stepTitles }: Props) {
   const [stepId, setStepId] = useState('');
   const [reason, setReason] = useState('');
   const [durations, setDurations] = useState<Record<string, number>>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
-  const [mode, setMode] = useState<ActorMode>('DEMO_ACTOR');
-  const [live, setLive] = useState<CurrentActor | null>(null);
-  const [liveError, setLiveError] = useState<string | null>(null);
-  const [liveLoading, setLiveLoading] = useState(false);
   const nowMs = uiNowMs();
   const activeWaiverIds = waivers.filter((w) => w.status === 'APPROVED' && !isExpiredApproval(w, nowMs)).map((w) => w.waiverId);
   const shownStatus = (w: WaiverRecord): string => (isExpiredApproval(w, nowMs) ? 'EXPIRED' : w.status);
   const panelFriendly = panelError === null ? null : friendlyError(panelError);
-  const demoActor = DEMO_ACTORS.find((a) => a.id === actorId) ?? DEMO_ACTORS[0]!;
-  // Live roles are shown for information only; the backend recomputes them from Jira.
-  const actor: WaiverActor | null =
-    mode === 'LIVE_JIRA'
-      ? live === null
-        ? null
-        : { mode, id: live.accountId, label: live.displayName, roles: live.isSafetyOfficer ? ['SAFETY_OFFICER'] : [] }
-      : { mode, ...demoActor };
-
-  const actorIdForReport = actor?.id ?? null;
-  useEffect(() => {
-    onActorChange?.(actorIdForReport);
-  }, [actorIdForReport, onActorChange]);
-  useEffect(() => {
-    if (mode !== 'LIVE_JIRA') return;
-    let cancelled = false;
-    setLiveLoading(true);
-    setLiveError(null);
-    void invoke('getCurrentActor')
-      .then((result) => {
-        if (!cancelled) setLive(result);
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) {
-          setLive(null);
-          setLiveError(errorMessage(err));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLiveLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [mode]);
   const selectedStep = shift.steps.some((s) => s.stepId === stepId) ? stepId : (shift.steps[0]?.stepId ?? '');
 
   const submit = async () => {
     setPanelError(null);
     if (selectedStep === '') return setFormError('Pick a step.');
     if (reason.trim().length < MIN_REASON) return setFormError(`Reason must be at least ${MIN_REASON} characters.`);
-    if (actor === null) return setFormError('Live Jira identity is not available. Switch to Demo Actor Mode or retry.');
+    if (actor === null) return setFormError('Live Jira identity is not available. Switch to Demo Actor Mode in the Active Role bar or retry.');
     setFormError(null);
     const error = await onRequest(selectedStep, reason.trim(), actor);
     if (error === null) setReason('');
@@ -108,7 +51,7 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
 
   const approve = async (waiverId: string) => {
     setPanelError(null);
-    if (actor === null) return setPanelError('Live Jira identity is not available. Switch to Demo Actor Mode or retry.');
+    if (actor === null) return setPanelError('Live Jira identity is not available. Switch to Demo Actor Mode in the Active Role bar or retry.');
     const error = await onApprove(waiverId, durations[waiverId] ?? DURATIONS[1]!, actor);
     if (error !== null) setPanelError(error);
   };
@@ -139,42 +82,6 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
         </p>
       </div>
 
-      <div className="persona">
-        <div className="segmented segmented-light" role="group" aria-label="Actor mode">
-          <button aria-pressed={mode === 'LIVE_JIRA'} onClick={() => setMode('LIVE_JIRA')}>Live Jira Identity</button>
-          <button aria-pressed={mode === 'DEMO_ACTOR'} onClick={() => setMode('DEMO_ACTOR')}>Demo Actor Mode</button>
-        </div>
-        {mode === 'DEMO_ACTOR' ? (
-          <>
-            <p className="demo-label">Demo Actor Mode &mdash; personas are chosen on this screen and are not verified</p>
-            <div className="segmented segmented-light" role="group" aria-label="Demo actor">
-              {DEMO_ACTORS.map((a) => (
-                <button key={a.id} aria-pressed={a.id === demoActor.id} onClick={() => setActorId(a.id)}>
-                  {a.label}
-                  {a.badge && <>{' '}<span className="role-pill">{a.badge}</span></>}
-                </button>
-              ))}
-            </div>
-          </>
-        ) : (
-          <div data-testid="live-identity">
-            {liveLoading && <p className="muted small">Loading your Jira identity...</p>}
-            {liveError && (
-              <p role="alert" className="form-error" data-testid="live-identity-error">
-                Could not read your Jira identity: {liveError} Demo Actor Mode still works.
-              </p>
-            )}
-            {live && (
-              <p className="small">
-                <strong>{live.displayName}</strong> ({live.accountId}){' '}
-                <span className={`pill ${live.isSafetyOfficer ? 'waiver-APPROVED' : 'waiver-PENDING'}`} data-testid="live-group-badge">
-                  {live.isSafetyOfficer ? 'safety-officers member' : 'not in safety-officers'}
-                </span>
-              </p>
-            )}
-          </div>
-        )}
-      </div>
       {panelFriendly && (
         <div role="alert" className="waiver-error" data-testid="waiver-error">
           <strong>Waiver rejected:</strong> <span data-testid="waiver-error-text">{panelFriendly.text}</span>
@@ -193,7 +100,7 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
         <label>
           Step
           <select value={selectedStep} onChange={(e) => setStepId(e.target.value)}>
-            {shift.steps.map((s) => <option key={s.stepId} value={s.stepId}>{stepText(s.stepId)}{s.completedAtIso === null ? '' : ' (signed off)'}</option>)}
+            {shift.steps.map((s) => <option key={s.stepId} value={s.stepId}>{stepText(s.stepId, stepTitles)}{s.completedAtIso === null ? '' : ' (signed off)'}</option>)}
           </select>
         </label>
         <label className="waiver-reason">
@@ -213,7 +120,7 @@ export function Waivers({ shift, waivers, gate, gateError, busy, onRecheck, onRe
             <li key={w.waiverId} className="waiver">
               <div className="waiver-top">
                 <strong>{w.waiverId}</strong>
-                <span className="muted">Step {stepText(w.stepId)}</span>
+                <span className="muted">Step {stepText(w.stepId, stepTitles)}</span>
                 <span className={`pill waiver-${shownStatus(w)}`} data-testid={`waiver-status-${w.waiverId}`}>{shownStatus(w)}</span>
               </div>
               <div className="small muted">

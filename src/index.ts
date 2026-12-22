@@ -26,9 +26,11 @@ import {
   getDashboardState,
   injectSimulatedEvent,
   loadCleanBaseline,
+  loadCustomScenario,
   loadDemoPreset,
   logStepCheck,
   requestWaiver,
+  saveCustomScenario,
   triggerHeartbeatAudit,
 } from './handlers/resolvers';
 import { getDriftHistory, runReadinessCheck } from './handlers/rovo';
@@ -90,7 +92,7 @@ async function resolveRovoIds(deps: HandlerDeps, payload: unknown, keys: readonl
   return resolved;
 }
 /**
- * Actor resolution for waiver resolvers. LIVE_JIRA: the actor comes from Jira server-side and any client-supplied identity/role keys are discarded.
+ * Actor resolution for waiver and drift-hold resolvers. LIVE_JIRA: the actor comes from Jira server-side and any client-supplied identity/role keys are discarded.
  * DEMO_ACTOR or omitted: the payload passes through unchanged apart from the actorMode flag itself. Any other actorMode value is left in the payload so C8's strict schema rejects it.
  * IN: payload: unknown; identity: maps the Jira actor to the payload keys it owns. OUT: payload for the C8 handler.
  * FAILS-WITH: SafeRangeError('C8', 'jira-identity', 'JIRA_IDENTITY_FAILED') in LIVE_JIRA mode when the lookup fails.
@@ -106,7 +108,7 @@ async function applyActorMode(payload: unknown, identity: (actor: CurrentJiraAct
   if (actorMode !== 'LIVE_JIRA') {
     return payload;
   }
-  const clean = Object.fromEntries(Object.entries(rest).filter(([key]) => !['requestedBy', 'approverId', 'approverRoles'].includes(key)));
+  const clean = Object.fromEntries(Object.entries(rest).filter(([key]) => !['requestedBy', 'approverId', 'approverRoles', 'reviewerId', 'reviewerRoles'].includes(key)));
   return { ...clean, ...identity(await fetchCurrentJiraActor()) };
 }
 
@@ -140,7 +142,11 @@ resolver.define('approveWaiver', async ({ payload }: ResolverRequest) =>
   ),
 );
 resolver.define('acknowledgeLatestSop', ({ payload }: ResolverRequest) => acknowledgeLatestSop(createHandlerDeps(), payload));
-resolver.define('acknowledgeDriftHold', ({ payload }: ResolverRequest) => acknowledgeDriftHold(createHandlerDeps(), payload));
+resolver.define('acknowledgeDriftHold', async ({ payload }: ResolverRequest) =>
+  acknowledgeDriftHold(createHandlerDeps(), await applyActorMode(payload, (actor) => ({ reviewerId: actor.accountId, reviewerRoles: actor.isSafetyOfficer ? ['SAFETY_OFFICER'] : [] }))),
+);
+resolver.define('saveCustomScenario', ({ payload }: ResolverRequest) => saveCustomScenario(createHandlerDeps(), payload));
+resolver.define('loadCustomScenario', () => loadCustomScenario(createHandlerDeps()));
 resolver.define('syncSopToConfluence', () => syncActiveSopToConfluence(createHandlerDeps()));
 resolver.define('checkWorkflowGate', ({ payload }: ResolverRequest) => checkWorkflowGate(createHandlerDeps(), payload));
 

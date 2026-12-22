@@ -22,6 +22,8 @@ import type { ValidationDecision } from '../contracts/validation';
 import type { WaiverRecord } from '../contracts/waiver';
 import {
   assetFallbackKey,
+  customMetaKey,
+  customPresetKey,
   heartbeatsKey,
   presetActiveKey,
   readinessKey,
@@ -60,6 +62,13 @@ export interface DashboardState {
   readonly lastReadiness: ReadinessReport | null;
   /** Waivers stored for the active shift (waivers:<shiftId>); empty only when the key is absent. */
   readonly waivers: WaiverRecord[];
+  /** True while the user's custom plant is the active scenario (preset.presetId then carries a demo id only for contract compatibility). */
+  readonly isCustomActive?: boolean;
+  /** True once a custom plant has been saved (it survives switching to a demo preset). */
+  readonly hasCustomScenario?: boolean;
+  /** Plain-English checklist step titles of the active custom plant. */
+  readonly customStepTitles?: Record<string, string>;
+  readonly customFacilityName?: string;
 }
 
 /** Human-readable result of a dashboard-triggered heartbeat audit. */
@@ -86,7 +95,7 @@ const ApproveWaiverPayloadSchema = z.strictObject({
   approverRoles: z.array(z.string()),
   durationMinutes: FiniteNumber,
 });
-const DriftReviewPayloadSchema = z.strictObject({ shiftId: NonEmptyString, reviewerId: z.string().trim().min(1), reason: z.string().trim().min(10) });
+const DriftReviewPayloadSchema = z.strictObject({ shiftId: NonEmptyString, reviewerId: z.string().trim().min(1), reviewerRoles: z.array(z.string()), reason: z.string().trim().min(10) });
 const StoredDriftReviewSchema = z.strictObject({ shiftId: NonEmptyString, reviewerId: NonEmptyString, reason: NonEmptyString, reviewedAtIso: NonEmptyString }).nullable();
 const CheckGatePayloadSchema = z.strictObject({ shiftId: NonEmptyString });
 const AcknowledgeSopPayloadSchema = z.strictObject({ shiftId: NonEmptyString });
@@ -240,13 +249,17 @@ function applyDriftOverrides(report: ReadinessReport, breaches: readonly string[
 /**
  * Supervisor Drift Sign-Off: records an auditable human review that clears a historical drift WARN/FAIL for one shift.
  * Refused while a live sensor reading is above the limit (that must be re-verified in the Shift Checklist). Historical heartbeats are never touched.
- * IN: deps: HandlerDeps; payload: unknown ({ shiftId, reviewerId: non-blank, reason: >= 10 chars }, no extra keys).
+ * Only a SAFETY_OFFICER may clear a drift hold (same governance as C5 waiver approval).
+ * IN: deps: HandlerDeps; payload: unknown ({ shiftId, reviewerId: non-blank, reviewerRoles: string[], reason: >= 10 chars }, no extra keys).
  * OUT: the refreshed ReadinessReport (stored review: `drift-review:<shiftId>`).
- * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); ('C8', 'load-shift', 'SHIFT_NOT_FOUND');
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); ('C8', 'unauthorized', 'ROLE_REQUIRED'); ('C8', 'load-shift', 'SHIFT_NOT_FOUND');
  *             ('C8', 'acknowledge-drift', 'LIVE_SENSOR_BREACH'); everything runReadinessCheck can throw.
  */
 export async function acknowledgeDriftHold(deps: HandlerDeps, payload?: unknown): Promise<ReadinessReport> {
-  const { shiftId, reviewerId, reason } = parsePayload(DriftReviewPayloadSchema, payload);
+  const { shiftId, reviewerId, reviewerRoles, reason } = parsePayload(DriftReviewPayloadSchema, payload);
+  if (!reviewerRoles.includes('SAFETY_OFFICER')) {
+    throw c8Error('unauthorized', 'ROLE_REQUIRED', 'clearing a drift hold requires the SAFETY_OFFICER role');
+  }
   const shift = await loadShift(deps, shiftId);
   const breaches = liveSensorBreaches(shift, latestSensorLimit(await loadHeartbeats(deps, shift.assetId), shift.assetId));
   if (breaches.length > 0) {
@@ -290,6 +303,7 @@ export async function loadDemoPreset(deps: HandlerDeps, payload?: unknown): Prom
       logger.info('seed-heartbeats', 'heartbeat history already present; left untouched', { assetId: asset.assetId, recordCount: existing.length });
     }
   }
+  await markCustomInactive(deps);
   logger.info('activate-preset', 'demo preset activated', { presetId });
   return dashboardStateFor(deps, preset);
 }
@@ -329,8 +343,11 @@ export async function injectSimulatedEvent(deps: HandlerDeps, payload?: unknown)
 export async function loadCleanBaseline(deps: HandlerDeps, payload?: unknown): Promise<DashboardState> {
   const { presetId: requested } = parsePayload(CleanBaselinePayloadSchema, payload ?? {});
   const stored = await readOptional(deps, presetActiveKey(), IndustryPresetSchema, 'load-preset');
+  const customMeta = await readOptional(deps, customMetaKey(), CustomMetaSchema, 'load-custom');
+  // With the custom plant active (and no demo preset requested) the baseline is built on the custom plant, never on a demo preset.
+  const useCustom = requested === undefined && customMeta?.isCustomActive === true;
   const presetId = requested ?? stored?.presetId ?? 'chemical';
-  const { preset: seeded } = await loadDemoPreset(deps, { presetId });
+  const { preset: seeded } = useCustom ? await loadCustomScenario(deps) : await loadDemoPreset(deps, { presetId });
   const nowIso = deps.clock.nowIso();
   const nowMs = Date.parse(nowIso);
   const sop = seeded.sop;
@@ -557,9 +574,190 @@ async function dashboardStateFor(deps: HandlerDeps, preset: IndustryPreset): Pro
   // `shift:<id>` is the single source of truth for the live checklist; preset.activeShift is only the seed snapshot.
   const liveShift = await readOptional(deps, shiftKey(preset.activeShift.shiftId), ShiftRecordSchema, 'load-shift');
   const lastReadiness = await readOptional(deps, readinessKey(preset.activeShift.shiftId), ReadinessReportSchema, 'load-readiness');
+  const custom = await readOptional(deps, customMetaKey(), CustomMetaSchema, 'load-custom');
   return {
     preset: liveShift === undefined ? preset : { ...preset, activeShift: liveShift },
     lastReadiness: lastReadiness === undefined ? null : lastReadiness,
     waivers: await loadWaivers(deps, preset.activeShift.shiftId),
+    ...(custom === undefined
+      ? {}
+      : {
+          hasCustomScenario: true,
+          isCustomActive: custom.isCustomActive,
+          ...(custom.isCustomActive ? { customStepTitles: custom.stepTitles, customFacilityName: custom.facilityName } : {}),
+        }),
   };
+}
+
+const PRINTABLE_ASCII = /^[\x20-\x7E]+$/;
+const SAFE_ID = /^[A-Z0-9][A-Z0-9_-]{1,31}$/;
+const VERSION = /^v?\d+(\.\d+){0,2}$/i;
+const printable = (min: number, max: number) => z.string().trim().min(min).max(max).regex(PRINTABLE_ASCII, 'use printable ASCII characters only');
+const safeId = z.string().trim().regex(SAFE_ID, 'use 2-32 characters: A-Z, 0-9, hyphen, underscore (starting with a letter or digit)');
+const CUSTOM_PRESET_ID = 'chemical' as const;
+const CUSTOM_HISTORY_DRIFT_LATE = [0, 0, 0, 15, 25, 40] as const;
+const CUSTOM_DEMO_LINK_BASE = 'https://saferange-demo.atlassian.net/wiki/spaces/SAFERANGE/pages';
+
+/** User-provided plant definition (Custom mode). Strict: unknown keys, bad ids and non-positive limits are rejected loudly. */
+export const CustomScenarioInputSchema = z
+  .strictObject({
+    facilityName: printable(3, 80),
+    batchName: printable(3, 80),
+    assetId: safeId,
+    assetName: printable(3, 80),
+    sensorName: printable(2, 50),
+    sensorUpperLimit: z.number().positive(),
+    sopId: safeId,
+    sopTitle: printable(3, 100),
+    sopVersionUsed: z.string().trim().regex(VERSION, 'use a version such as v1.0'),
+    sopLatestVersion: z.string().trim().regex(VERSION, 'use a version such as v1.1'),
+    baselineMode: z.enum(['CLEAN', 'DRIFT_WARNING']),
+    steps: z
+      .array(
+        z.strictObject({
+          stepId: z.string().trim().regex(/^[A-Z][A-Z0-9_-]{0,15}$/, 'use a short id such as S1'),
+          title: printable(3, 80),
+          dueOffsetMinutes: z.number().int().min(15).max(720),
+        }),
+      )
+      .min(2)
+      .max(6),
+  })
+  .superRefine((input, ctx) => {
+    const ids = input.steps.map((s) => s.stepId);
+    if (new Set(ids).size !== ids.length) ctx.addIssue({ code: 'custom', path: ['steps'], message: 'step ids must be unique' });
+  });
+export type CustomScenarioInput = z.infer<typeof CustomScenarioInputSchema>;
+
+const CustomMetaSchema = z.strictObject({
+  isCustom: z.literal(true),
+  isCustomActive: z.boolean(),
+  facilityName: NonEmptyString,
+  sensorName: NonEmptyString,
+  stepTitles: z.record(z.string(), z.string()),
+  customInput: CustomScenarioInputSchema,
+});
+type CustomMeta = z.infer<typeof CustomMetaSchema>;
+
+/** Complete contract-valid preset for a user plant, anchored to nowIso. The presetId is a demo id only because IndustryPresetSchema requires one. */
+function buildCustomPreset(input: CustomScenarioInput, nowIso: string): IndustryPreset {
+  const nowMs = Math.floor(Date.parse(nowIso) / 1000) * 1000;
+  const shiftId = `${input.assetId}-01`;
+  const today = utcDate(isoFromMs(nowMs));
+  const reading = Math.round(input.sensorUpperLimit * BASELINE_SENSOR_RATIO * 100) / 100;
+  const late = input.baselineMode === 'DRIFT_WARNING' ? CUSTOM_HISTORY_DRIFT_LATE : [0, 0, 0, 0, 0, 0];
+  const changed = input.sopVersionUsed.trim() === input.sopLatestVersion.trim() ? [] : [input.steps[0]?.stepId ?? ''];
+  return IndustryPresetSchema.parse({
+    presetId: CUSTOM_PRESET_ID,
+    assets: [{ assetId: input.assetId, name: input.assetName, operationalState: 'OPERATIONAL', calibrationDueIso: isoFromMs(nowMs + 365 * DAY_MS), openMaintenanceIssueKeys: [] }],
+    sop: { sopId: input.sopId, title: input.sopTitle, latestApprovedVersion: input.sopLatestVersion, requiredStepIds: input.steps.map((s) => s.stepId), changedStepIds: changed },
+    heartbeats: late.map((lateMinutes, i) => ({
+      dateIso: utcDate(shiftIso(`${today}T00:00:00Z`, i - BASELINE_DAYS)),
+      shiftId: `${shiftId}-HIST-${i + 1}`,
+      assetId: input.assetId,
+      lateMinutes,
+      missingStepIds: [],
+      maxSensorReading: reading,
+      sensorUpperLimit: input.sensorUpperLimit,
+      activeWaiverCount: 0,
+      auditStatus: 'OK',
+    })),
+    activeShift: {
+      shiftId,
+      batchName: input.batchName,
+      assetId: input.assetId,
+      sopId: input.sopId,
+      sopVersionUsed: input.sopVersionUsed,
+      stage: 'ACTIVE',
+      steps: input.steps.map((s, i) => ({ stepId: s.stepId, order: i + 1, completedAtIso: null, operatorId: null, sensorValue: null, scheduledAtIso: isoFromMs(nowMs + s.dueOffsetMinutes * 60_000) })),
+    },
+    twgLinks: [{ sourceAssetId: input.assetId, targetType: 'CONFLUENCE_SOP', targetId: input.sopId, title: `${input.sopId} - ${input.sopTitle} (${input.sopLatestVersion})`, url: `${CUSTOM_DEMO_LINK_BASE}/custom-${input.sopId}` }],
+  });
+}
+
+/** Writes a preset as the active scenario with a clean slate (waivers, drift review and stale readiness removed). Custom heartbeats replace the stored history of the custom asset. */
+async function activateCustomPreset(deps: HandlerDeps, preset: IndustryPreset, step: string): Promise<void> {
+  const shiftId = preset.activeShift.shiftId;
+  await writeKey(deps, presetActiveKey(), preset, step);
+  await writeKey(deps, shiftKey(shiftId), preset.activeShift, step);
+  await writeKey(deps, waiversKey(shiftId), [], step);
+  await clearDriftReview(deps, shiftId, step);
+  try {
+    await deps.storage.delete(readinessKey(shiftId));
+  } catch (cause) {
+    throw c8Error(step, 'STORAGE_FAILED', `could not delete readiness:${shiftId}: ${cause instanceof Error ? cause.message : String(cause)}`, cause);
+  }
+  await writeKey(deps, sopFallbackKey(preset.sop.sopId), preset.sop, step);
+  for (const asset of preset.assets) {
+    await writeKey(deps, assetFallbackKey(asset.assetId), asset, step);
+    await writeKey(deps, twgFallbackKey(asset.assetId), preset.twgLinks.filter((link) => link.sourceAssetId === asset.assetId), step);
+    await writeKey(deps, heartbeatsKey(asset.assetId), preset.heartbeats.filter((record) => record.assetId === asset.assetId), step);
+  }
+}
+
+/** Marks a saved custom plant as inactive (demo preset loaded) without deleting `preset:custom` or the metadata. */
+async function markCustomInactive(deps: HandlerDeps): Promise<void> {
+  const meta = await readOptional(deps, customMetaKey(), CustomMetaSchema, 'load-custom');
+  if (meta !== undefined && meta.isCustomActive) {
+    await writeKey(deps, customMetaKey(), { ...meta, isCustomActive: false }, 'activate-preset');
+  }
+}
+
+/** Asset ids of the bundled demo presets: a custom plant must not reuse them, because demo heartbeat history is never overwritten. */
+async function demoAssetIds(deps: HandlerDeps): Promise<Set<string>> {
+  const ids = new Set<string>();
+  for (const presetId of PresetIdSchema.options) {
+    const raw = await callUpstream('load-preset', `seed preset ${presetId}`, () => deps.seeds.loadPreset(presetId));
+    if (raw === undefined || raw === null) continue;
+    for (const asset of parseIndustryPreset(raw).assets) ids.add(asset.assetId);
+  }
+  return ids;
+}
+
+async function activateCustomInput(deps: HandlerDeps, input: CustomScenarioInput, step: string): Promise<DashboardState> {
+  const preset = buildCustomPreset(input, deps.clock.nowIso());
+  const meta: CustomMeta = {
+    isCustom: true,
+    isCustomActive: true,
+    facilityName: input.facilityName,
+    sensorName: input.sensorName,
+    stepTitles: Object.fromEntries(input.steps.map((s) => [s.stepId, s.title])),
+    customInput: input,
+  };
+  await writeKey(deps, customPresetKey(), preset, step);
+  await writeKey(deps, customMetaKey(), meta, step);
+  await activateCustomPreset(deps, preset, step);
+  logger.info(step, 'custom plant activated', { assetId: input.assetId, shiftId: preset.activeShift.shiftId });
+  return dashboardStateFor(deps, preset);
+}
+
+/**
+ * Save a user-defined plant (facility, equipment, SOP, sensor limit, checklist steps) and make it the active scenario.
+ * Builds a contract-valid preset anchored to the injected clock (steps due now + offset, calibration due in one year, 6 history days per baselineMode)
+ * and stores it as `preset:custom` (kept when demo presets are loaded later), plus `custom:meta`; waivers and drift review of the shift are reset.
+ * IN: deps: HandlerDeps; payload: unknown (CustomScenarioInput, no extra keys).
+ * OUT: DashboardState of the custom plant with isCustomActive, hasCustomScenario, customStepTitles and customFacilityName.
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); ('C8', 'save-custom', 'CUSTOM_ID_RESERVED' | 'PRESET_INVALID'); storage errors from src/handlers/internal.ts.
+ */
+export async function saveCustomScenario(deps: HandlerDeps, payload?: unknown): Promise<DashboardState> {
+  const input = parsePayload(CustomScenarioInputSchema, payload);
+  if ((await demoAssetIds(deps)).has(input.assetId)) {
+    throw c8Error('save-custom', 'CUSTOM_ID_RESERVED', `asset id ${input.assetId} belongs to a demo preset; choose a different asset id`);
+  }
+  return activateCustomInput(deps, input, 'save-custom');
+}
+
+/**
+ * Re-activate the saved custom plant (after the user switched to a demo preset), re-anchoring all dates to the injected clock and resetting waivers and drift review.
+ * IN: deps: HandlerDeps; payload is ignored.
+ * OUT: DashboardState of the custom plant.
+ * FAILS-WITH: SafeRangeError('C8', 'load-custom', 'CUSTOM_NOT_FOUND'); storage errors from src/handlers/internal.ts.
+ */
+export async function loadCustomScenario(deps: HandlerDeps): Promise<DashboardState> {
+  const saved = await readOptional(deps, customPresetKey(), IndustryPresetSchema, 'load-custom');
+  const meta = await readOptional(deps, customMetaKey(), CustomMetaSchema, 'load-custom');
+  if (saved === undefined || meta === undefined) {
+    throw c8Error('load-custom', 'CUSTOM_NOT_FOUND', 'no custom plant has been saved yet; use + Add Your Data first');
+  }
+  return activateCustomInput(deps, meta.customInput, 'load-custom');
 }

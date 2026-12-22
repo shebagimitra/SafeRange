@@ -25,10 +25,12 @@ import {
   getDashboardState,
   injectSimulatedEvent,
   loadCleanBaseline,
+  loadCustomScenario,
   loadDemoPreset,
   logStepCheck,
   requestWaiver,
   runReadinessCheck,
+  saveCustomScenario,
   triggerHeartbeatAudit,
 } from '../../src/handlers/resolvers';
 import { scheduledHeartbeatAudit } from '../../src/handlers/trigger';
@@ -101,6 +103,7 @@ function makeEnv(options: { seedStorage?: boolean; clients?: Partial<AtlassianCl
     store.set(waiversKey(SHIFT_ID), [structuredClone(waiver)]);
   }
   const setSpy = vi.fn((key: StorageKey, value: unknown): Promise<void> => {
+    if (value === null || value === undefined) throw new TypeError(`refusing to store ${String(value)} at ${key}`);
     store.set(key, structuredClone(value));
     return Promise.resolve();
   });
@@ -731,7 +734,7 @@ describe('live sensor spike, re-verification and supervisor drift sign-off (real
   }
   const drift = (report: { checks: { code: string; status: string; summary: string }[] }) => report.checks.find((c) => c.code === 'DRIFT');
   const spikeEvent = (shiftId: string, assetId: string, stepId: string) => ({ event: { type: 'SENSOR_SPIKE', shiftId, assetId, payload: { stepId, sensorValue: 96.5 } } });
-  const review = { reviewerId: 'sup-1', reason: 'Reviewed drift trend with the shift lead' };
+  const review = { reviewerId: 'sup-1', reviewerRoles: ['SAFETY_OFFICER'], reason: 'Reviewed drift trend with the shift lead' };
 
   it('SENSOR_SPIKE 96.5 on a clean baseline gives HOLD with DRIFT FAIL; re-logging 22.5 returns PASS', async () => {
     const env = liveEnv();
@@ -772,8 +775,8 @@ describe('live sensor spike, re-verification and supervisor drift sign-off (real
     expect(held.status).toBe('HOLD');
     expect(drift(held)?.status).toBe('FAIL');
 
-    await expectC8(acknowledgeDriftHold(env.deps, { shiftId, reviewerId: ' ', reason: review.reason }), 'validate-payload', 'PAYLOAD_INVALID');
-    await expectC8(acknowledgeDriftHold(env.deps, { shiftId, reviewerId: 'sup-1', reason: 'too short' }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(acknowledgeDriftHold(env.deps, { shiftId, ...review, reviewerId: ' ' }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(acknowledgeDriftHold(env.deps, { shiftId, ...review, reason: 'too short' }), 'validate-payload', 'PAYLOAD_INVALID');
 
     await injectSimulatedEvent(env.deps, spikeEvent(shiftId, assetId, stepId));
     await expectC8(acknowledgeDriftHold(env.deps, { shiftId, ...review }), 'acknowledge-drift', 'LIVE_SENSOR_BREACH');
@@ -823,5 +826,211 @@ describe('live sensor spike, re-verification and supervisor drift sign-off (real
       expect(value).not.toBeNull();
       expect(value).not.toBeUndefined();
     }
+  });
+});
+
+describe('Drift Hold requires SAFETY_OFFICER (real seeds)', () => {
+  const seeds = createSeedLoader({ chemical: chemicalSeed, nuclear: nuclearSeed, explosives: explosivesSeed });
+  const NOW_LIVE = '2026-12-23T10:00:00Z';
+  async function heldEnv(): Promise<{ env: Env; shiftId: string }> {
+    const env = makeEnv({ seedStorage: false, nowIso: NOW_LIVE });
+    Object.assign(env.deps.seeds, seeds);
+    env.clients.getAssetStatus.mockImplementation((assetId: string) => Promise.resolve(structuredClone(env.store.get(assetFallbackKey(assetId)) ?? null)));
+    env.clients.getSopMetadata.mockImplementation((sopId: string) => Promise.resolve(structuredClone(env.store.get(sopFallbackKey(sopId)) ?? null)));
+    env.clients.getTwgLinks.mockImplementation((assetId: string) => Promise.resolve(structuredClone(env.store.get(twgFallbackKey(assetId)) ?? [])));
+    const { preset: base } = await loadCleanBaseline(env.deps);
+    const { shiftId, assetId } = base.activeShift;
+    const clean = env.store.get(heartbeatsKey(assetId)) as HeartbeatRecord[];
+    env.store.set(heartbeatsKey(assetId), clean.map((beat, i) => (i < 4 ? { ...beat, maxSensorReading: (beat.sensorUpperLimit ?? 0) * 0.95 } : beat)));
+    return { env, shiftId };
+  }
+  const base = { reviewerId: 'op-1', reason: 'Reviewed drift trend with the shift lead' };
+  it('rejects [] and [LINE_OPERATOR] with ROLE_REQUIRED, stores nothing, and succeeds with [SAFETY_OFFICER]', async () => {
+    const { env, shiftId } = await heldEnv();
+    await expectC8(acknowledgeDriftHold(env.deps, { shiftId, ...base, reviewerRoles: [] }), 'unauthorized', 'ROLE_REQUIRED');
+    await expectC8(acknowledgeDriftHold(env.deps, { shiftId, ...base, reviewerRoles: ['LINE_OPERATOR'] }), 'unauthorized', 'ROLE_REQUIRED');
+    await expect(acknowledgeDriftHold(env.deps, { shiftId, ...base, reviewerRoles: [] })).rejects.toThrow('clearing a drift hold requires the SAFETY_OFFICER role');
+    expect(env.store.has(`drift-review:${shiftId}`)).toBe(false);
+    await expectC8(acknowledgeDriftHold(env.deps, { shiftId, ...base }), 'validate-payload', 'PAYLOAD_INVALID');
+    const cleared = await acknowledgeDriftHold(env.deps, { shiftId, ...base, reviewerId: 'so-1', reviewerRoles: ['SAFETY_OFFICER'] });
+    expect(cleared.status).toBe('PASS');
+    expect(env.store.get(`drift-review:${shiftId}`)).toMatchObject({ reviewerId: 'so-1' });
+  });
+  it('keeps the LIVE_SENSOR_BREACH refusal for a Safety Officer', async () => {
+    const { env, shiftId } = await heldEnv();
+    const state = await getDashboardState(env.deps);
+    const stepId = state.preset.activeShift.steps[1]?.stepId ?? '';
+    await injectSimulatedEvent(env.deps, { event: { type: 'SENSOR_SPIKE', shiftId, assetId: state.preset.activeShift.assetId, payload: { stepId, sensorValue: 96.5 } } });
+    await expectC8(acknowledgeDriftHold(env.deps, { shiftId, ...base, reviewerRoles: ['SAFETY_OFFICER'] }), 'acknowledge-drift', 'LIVE_SENSOR_BREACH');
+  });
+});
+
+describe('Custom plant onboarding (saveCustomScenario / loadCustomScenario)', () => {
+  const seeds = createSeedLoader({ chemical: chemicalSeed, nuclear: nuclearSeed, explosives: explosivesSeed });
+  const NOW_CUSTOM = '2026-12-23T10:00:00Z';
+  const INPUT = {
+    facilityName: 'Cold Storage Ammonia Plant',
+    batchName: 'Freezer Hall Evening Shift',
+    assetId: 'AMM-COMP-02',
+    assetName: 'Ammonia Compressor 02',
+    sensorName: 'Discharge pressure (psi)',
+    sensorUpperLimit: 250,
+    sopId: 'AMM-SOP-01',
+    sopTitle: 'Ammonia Compressor Shift Check',
+    sopVersionUsed: 'v1.0',
+    sopLatestVersion: 'v1.0',
+    baselineMode: 'CLEAN',
+    steps: [
+      { stepId: 'S1', title: 'Confirm compressor ID', dueOffsetMinutes: 60 },
+      { stepId: 'S2', title: 'Record discharge pressure', dueOffsetMinutes: 120 },
+      { stepId: 'S3', title: 'Walk down leak detectors', dueOffsetMinutes: 180 },
+    ],
+  };
+  function customEnv(nowIso = NOW_CUSTOM): Env {
+    const env = makeEnv({ seedStorage: false, nowIso });
+    Object.assign(env.deps.seeds, seeds);
+    env.clients.getAssetStatus.mockImplementation((assetId: string) => Promise.resolve(structuredClone(env.store.get(assetFallbackKey(assetId)) ?? null)));
+    env.clients.getSopMetadata.mockImplementation((sopId: string) => Promise.resolve(structuredClone(env.store.get(sopFallbackKey(sopId)) ?? null)));
+    env.clients.getTwgLinks.mockImplementation((assetId: string) => Promise.resolve(structuredClone(env.store.get(twgFallbackKey(assetId)) ?? [])));
+    return env;
+  }
+  const at = (env: Env, nowIso: string): HandlerDeps => ({ ...env.deps, clock: { nowIso: () => nowIso } });
+
+  it('validates ids, limits, step counts, offsets, text and unknown keys loudly, and writes nothing', async () => {
+    const env = customEnv();
+    const bad: Array<Record<string, unknown>> = [
+      { assetId: 'boiler 3' },
+      { assetId: 'a' },
+      { assetId: ' -BAD' },
+      { sopId: 'sop 1' },
+      { sensorUpperLimit: 0 },
+      { sensorUpperLimit: -5 },
+      { sensorUpperLimit: Number.POSITIVE_INFINITY },
+      { sensorUpperLimit: '250' },
+      { facilityName: 'ab' },
+      { facilityName: 'Caf\u00e9 plant' },
+      { sensorName: 'x' },
+      { sopVersionUsed: 'latest' },
+      { baselineMode: 'RANDOM' },
+      { steps: [INPUT.steps[0]] },
+      { steps: [...INPUT.steps, ...INPUT.steps, ...INPUT.steps].map((s, i) => ({ ...s, stepId: `S${i + 1}` })) },
+      { steps: [{ ...INPUT.steps[0], dueOffsetMinutes: 5 }, INPUT.steps[1]] },
+      { steps: [{ ...INPUT.steps[0], dueOffsetMinutes: 721 }, INPUT.steps[1]] },
+      { steps: [{ ...INPUT.steps[0], dueOffsetMinutes: 30.5 }, INPUT.steps[1]] },
+      { steps: [INPUT.steps[0], { ...INPUT.steps[1], stepId: 'S1' }] },
+      { extra: 'nope' },
+    ];
+    for (const patch of bad) {
+      await expectC8(saveCustomScenario(env.deps, { ...INPUT, ...patch }), 'validate-payload', 'PAYLOAD_INVALID');
+    }
+    await expectC8(saveCustomScenario(env.deps, undefined), 'validate-payload', 'PAYLOAD_INVALID');
+    expect(env.setSpy).not.toHaveBeenCalled();
+  });
+
+  it('trims the asset id and rejects ids that belong to a demo preset', async () => {
+    const env = customEnv();
+    const saved = await saveCustomScenario(env.deps, { ...INPUT, assetId: '  AMM-COMP-02  ' });
+    expect(saved.preset.activeShift.assetId).toBe('AMM-COMP-02');
+    await expectC8(saveCustomScenario(env.deps, { ...INPUT, assetId: 'CHEM-SKID-01' }), 'save-custom', 'CUSTOM_ID_RESERVED');
+  });
+
+  it('saves and activates a clean plant: PASS readiness, anchored dates, custom meta, demo SOP link, and a working Workflow Gate', async () => {
+    const env = customEnv();
+    const state = await saveCustomScenario(env.deps, INPUT);
+    expect(state).toMatchObject({ isCustomActive: true, hasCustomScenario: true, customFacilityName: INPUT.facilityName, customStepTitles: { S1: 'Confirm compressor ID', S2: 'Record discharge pressure', S3: 'Walk down leak detectors' } });
+    const { activeShift } = state.preset;
+    expect(activeShift.shiftId).toBe('AMM-COMP-02-01');
+    expect(activeShift.steps.map((s) => s.scheduledAtIso)).toEqual(['2026-12-23T11:00:00Z', '2026-12-23T12:00:00Z', '2026-12-23T13:00:00Z']);
+    expect(state.preset.assets[0]?.calibrationDueIso).toBe('2027-12-23T10:00:00Z');
+    expect(state.preset.twgLinks).toMatchObject([{ targetType: 'CONFLUENCE_SOP', targetId: 'AMM-SOP-01' }]);
+    expect(state.preset.heartbeats).toHaveLength(6);
+    expect(state.preset.heartbeats.map((h) => h.lateMinutes)).toEqual([0, 0, 0, 0, 0, 0]);
+    expect(env.store.get('custom:meta')).toMatchObject({ isCustom: true, isCustomActive: true, facilityName: INPUT.facilityName, sensorName: INPUT.sensorName, stepTitles: { S1: 'Confirm compressor ID' }, customInput: { assetId: 'AMM-COMP-02' } });
+    expect(IndustryPresetSchema.parse(env.store.get('preset:custom'))).toEqual(IndustryPresetSchema.parse(env.store.get(presetActiveKey())));
+
+    const report = await runReadinessCheck(env.deps, { shiftId: activeShift.shiftId, assetId: 'AMM-COMP-02' });
+    expect(report.status).toBe('PASS');
+    expect(report.humanActionRequired).toBe(true);
+
+    const blocked = await checkWorkflowGate(env.deps, { shiftId: activeShift.shiftId });
+    expect(blocked.allowed).toBe(false);
+    for (const step of activeShift.steps) {
+      await logStepCheck(env.deps, { shiftId: activeShift.shiftId, stepId: step.stepId, operatorId: 'op-9', sensorValue: step.stepId === 'S2' ? 180 : null });
+    }
+    await expect(checkWorkflowGate(env.deps, { shiftId: activeShift.shiftId })).resolves.toMatchObject({ allowed: true });
+    for (const [, value] of env.setSpy.mock.calls as [StorageKey, unknown][]) {
+      expect(value).not.toBeNull();
+      expect(value).not.toBeUndefined();
+      expect(JSON.stringify(value)).not.toMatch(/nullundefined|undefinednull/);
+    }
+  });
+
+  it('DRIFT_WARNING baseline produces rising lateness 0,0,0,15,25,40 and a drift WARN', async () => {
+    const env = customEnv();
+    const state = await saveCustomScenario(env.deps, { ...INPUT, baselineMode: 'DRIFT_WARNING' });
+    expect(state.preset.heartbeats.map((h) => h.lateMinutes)).toEqual([0, 0, 0, 15, 25, 40]);
+    const report = await runReadinessCheck(env.deps, { shiftId: state.preset.activeShift.shiftId, assetId: 'AMM-COMP-02' });
+    expect(report.checks.find((c) => c.code === 'DRIFT')?.status).toBe('WARN');
+    expect(report.status).toBe('REVIEW_REQUIRED');
+  });
+
+  it('flags an SOP revision gap when used and latest versions differ', async () => {
+    const env = customEnv();
+    const state = await saveCustomScenario(env.deps, { ...INPUT, sopLatestVersion: 'v1.1' });
+    const report = await runReadinessCheck(env.deps, { shiftId: state.preset.activeShift.shiftId, assetId: 'AMM-COMP-02' });
+    expect(report.checks.find((c) => c.code === 'SOP')?.status).not.toBe('PASS');
+  });
+
+  it('save resets waivers and the drift review of the shift', async () => {
+    const env = customEnv();
+    await saveCustomScenario(env.deps, INPUT);
+    env.store.set(waiversKey('AMM-COMP-02-01'), [structuredClone(waiver)]);
+    env.store.set('drift-review:AMM-COMP-02-01', { shiftId: 'AMM-COMP-02-01', reviewerId: 'so-1', reason: 'Reviewed drift trend', reviewedAtIso: NOW_CUSTOM });
+    const again = await saveCustomScenario(env.deps, INPUT);
+    expect(again.waivers).toEqual([]);
+    expect(env.store.get(waiversKey('AMM-COMP-02-01'))).toEqual([]);
+    expect(env.store.has('drift-review:AMM-COMP-02-01')).toBe(false);
+  });
+
+  it('keeps preset:custom when switching to chemical and back; loadCustomScenario re-anchors dates and resets state', async () => {
+    const env = customEnv();
+    await saveCustomScenario(env.deps, INPUT);
+    const saved = structuredClone(env.store.get('preset:custom'));
+    const chemical = await loadDemoPreset(env.deps, { presetId: 'chemical' });
+    expect(chemical).toMatchObject({ isCustomActive: false, hasCustomScenario: true });
+    expect(chemical.customStepTitles).toBeUndefined();
+    expect(chemical.preset.activeShift.shiftId).toBe('CHEM-107');
+    expect(env.store.get('preset:custom')).toEqual(saved);
+    expect(env.store.get('custom:meta')).toMatchObject({ isCustomActive: false, customInput: { assetId: 'AMM-COMP-02' } });
+
+    env.store.set(waiversKey('AMM-COMP-02-01'), [structuredClone(waiver)]);
+    const back = await loadCustomScenario(at(env, '2026-12-24T08:00:00Z'));
+    expect(back).toMatchObject({ isCustomActive: true, hasCustomScenario: true, customFacilityName: INPUT.facilityName, waivers: [] });
+    expect(back.preset.activeShift.assetId).toBe('AMM-COMP-02');
+    expect(back.preset.activeShift.steps[0]?.scheduledAtIso).toBe('2026-12-24T09:00:00Z');
+    expect(back.customStepTitles).toEqual({ S1: 'Confirm compressor ID', S2: 'Record discharge pressure', S3: 'Walk down leak detectors' });
+    expect(env.store.get('custom:meta')).toMatchObject({ isCustomActive: true });
+    const report = await runReadinessCheck(at(env, '2026-12-24T08:00:00Z'), { shiftId: 'AMM-COMP-02-01', assetId: 'AMM-COMP-02' });
+    expect(report.status).toBe('PASS');
+    for (const [, value] of env.setSpy.mock.calls as [StorageKey, unknown][]) expect(value ?? null).not.toBeNull();
+  });
+
+  it('loadCustomScenario throws CUSTOM_NOT_FOUND before anything is saved', async () => {
+    const env = customEnv();
+    await expectC8(loadCustomScenario(env.deps), 'load-custom', 'CUSTOM_NOT_FOUND');
+    await loadDemoPreset(env.deps, { presetId: 'chemical' });
+    expect((await getDashboardState(env.deps)).hasCustomScenario).toBeUndefined();
+  });
+
+  it('All-Green Baseline on an active custom plant stays on the custom plant', async () => {
+    const env = customEnv();
+    await saveCustomScenario(env.deps, { ...INPUT, baselineMode: 'DRIFT_WARNING' });
+    const baseline = await loadCleanBaseline(env.deps);
+    expect(baseline).toMatchObject({ isCustomActive: true });
+    expect(baseline.preset.activeShift.assetId).toBe('AMM-COMP-02');
+    const report = await runReadinessCheck(env.deps, { shiftId: 'AMM-COMP-02-01', assetId: 'AMM-COMP-02' });
+    expect(report.status).toBe('PASS');
+    const demo = await loadCleanBaseline(env.deps, { presetId: 'chemical' });
+    expect(demo.isCustomActive).toBe(false);
   });
 });

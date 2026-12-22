@@ -8,12 +8,18 @@ import type { ReadinessReport } from '../../../src/contracts/readiness';
 import type { ShiftRecord } from '../../../src/contracts/shift';
 import type { ValidationDecision } from '../../../src/contracts/validation';
 import type { WaiverRecord } from '../../../src/contracts/waiver';
-export type { IndustryPreset, PresetId, SimulatedEvent, ReadinessReport, ShiftRecord, ValidationDecision, WaiverRecord };
+import type { CustomScenarioInput } from '../../../src/handlers/resolvers';
+export type { CustomScenarioInput, IndustryPreset, PresetId, SimulatedEvent, ReadinessReport, ShiftRecord, ValidationDecision, WaiverRecord };
 
 export interface DashboardState {
   preset: IndustryPreset;
   lastReadiness: ReadinessReport | null;
   waivers: WaiverRecord[];
+  /** Custom plant fields (see src/handlers/resolvers.ts DashboardState). */
+  isCustomActive?: boolean;
+  hasCustomScenario?: boolean;
+  customStepTitles?: Record<string, string>;
+  customFacilityName?: string;
 }
 
 export interface HeartbeatAuditSummary {
@@ -59,6 +65,14 @@ export interface ApproveWaiverPayload {
   durationMinutes: number;
   actorMode?: ActorMode;
 }
+/** Payload of acknowledgeDriftHold. LIVE_JIRA: the backend ignores reviewerId and reviewerRoles and resolves the Jira user itself. */
+export interface DriftHoldPayload {
+  shiftId: string;
+  reviewerId: string;
+  reviewerRoles: string[];
+  reason: string;
+  actorMode?: ActorMode;
+}
 /** Response of the syncSopToConfluence resolver: the published (created or updated) SOP page. */
 export interface SopSyncResult {
   pageId: string;
@@ -79,7 +93,9 @@ export interface ResolverMap {
   approveWaiver: { req: ApproveWaiverPayload; res: WaiverRecord };
   checkWorkflowGate: { req: { shiftId: string }; res: ValidationDecision };
   acknowledgeLatestSop: { req: { shiftId: string }; res: DashboardState };
-  acknowledgeDriftHold: { req: { shiftId: string; reviewerId: string; reason: string }; res: ReadinessReport };
+  acknowledgeDriftHold: { req: DriftHoldPayload; res: ReadinessReport };
+  saveCustomScenario: { req: CustomScenarioInput; res: DashboardState };
+  loadCustomScenario: { req: undefined; res: DashboardState };
   syncSopToConfluence: { req: undefined; res: SopSyncResult };
 }
 export type ResolverName = keyof ResolverMap;

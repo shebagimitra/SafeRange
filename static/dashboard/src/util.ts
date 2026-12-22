@@ -61,16 +61,21 @@ const STEP_LABELS: Record<string, string> = {
   E3: 'Record ambient temperature',
   E4: 'Reconcile manifest & exception owner',
 };
-/** Readable name for a step id, or '' when the step is not one of the demo steps. */
-export const stepLabel = (stepId: string): string => STEP_LABELS[stepId] ?? '';
+/** Readable name for a step id (custom plant titles first, then the demo labels), or '' when unknown. */
+export const stepLabel = (stepId: string, custom?: Record<string, string>): string =>
+  (custom !== undefined && Object.hasOwn(custom, stepId) ? custom[stepId] : undefined) ?? STEP_LABELS[stepId] ?? '';
 /** "C2" -> "C2 (middle dot) Record jacket-water temperature"; unknown ids stay as they are. */
-export const stepText = (stepId: string): string => (STEP_LABELS[stepId] === undefined ? stepId : `${stepId} \u00b7 ${STEP_LABELS[stepId]}`);
-
+export const stepText = (stepId: string, custom?: Record<string, string>): string => {
+  const label = stepLabel(stepId, custom);
+  return label === '' ? stepId : `${stepId} \u00b7 ${label}`;
+};
 const RPC_PREFIX = /^\s*There was an error invoking the function\s*-\s*/i;
 const FRIENDLY_CODES: Record<string, string> = {
   SELF_APPROVAL: 'Self-approval blocked: You cannot approve your own waiver request.',
   ROLE_REQUIRED: 'Safety Officer required: Switch to Safety Officer (or a Jira safety-officers member) to approve.',
   WAIVER_NOT_PENDING: 'Already decided: Only a PENDING waiver can be approved.',
+  CUSTOM_NOT_FOUND: 'No custom plant yet: use + Add Your Data to create one.',
+  CUSTOM_ID_RESERVED: 'Asset ID is reserved: that ID belongs to a demo preset, choose a different Asset ID.',
   DURATION_INVALID: 'Invalid duration: Pick one of the offered durations.',
 };
 export interface FriendlyError {

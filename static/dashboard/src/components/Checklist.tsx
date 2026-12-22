@@ -8,11 +8,13 @@ interface Props {
   busy: boolean;
   /** Safe upper sensor limit of the shift's asset (from the stored heartbeats), or null when unknown. */
   sensorLimit: number | null;
+  /** Plain-English step titles of a custom plant, preferred over the demo labels. */
+  stepTitles?: Record<string, string> | undefined;
   onSignOff: (stepId: string, operatorId: string, sensorValue: number | null) => Promise<void>;
 }
 
 /** Shift step cards. An incomplete card opens an inline sign-off form that calls logStepCheck. */
-export function Checklist({ shift, changedStepIds, busy, sensorLimit, onSignOff }: Props) {
+export function Checklist({ shift, changedStepIds, busy, sensorLimit, stepTitles, onSignOff }: Props) {
   const [openStep, setOpenStep] = useState<string | null>(null);
   const [operator, setOperator] = useState('');
   const [sensor, setSensor] = useState('');
@@ -57,7 +59,7 @@ export function Checklist({ shift, changedStepIds, busy, sensorLimit, onSignOff 
           const body = (
             <>
               <span className="step-id">{step.stepId}</span>
-              {stepLabel(step.stepId) && <span className="step-name">{stepLabel(step.stepId)}</span>}
+              {stepLabel(step.stepId, stepTitles) && <span className="step-name">{stepLabel(step.stepId, stepTitles)}</span>}
               {changedStepIds.includes(step.stepId) && <span className="tag tag-rev">Revised in SOP</span>}
               <span className={`tag ${complete ? 'tag-done' : 'tag-open'}`}>{complete ? 'Signed off' : 'Open'}</span>
               {overLimit && <span className="tag tag-over">OVER LIMIT</span>}

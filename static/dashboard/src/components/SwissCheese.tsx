@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { ReadinessReport } from '../types';
+import { isSafetyOfficer, type ActiveActor } from './ActiveRoleBar';
 
 type CheckCode = ReadinessReport['checks'][number]['code'];
 type CheckStatus = ReadinessReport['checks'][number]['status'];
@@ -36,8 +37,10 @@ function Hole({ cx, status }: { cx: number; status: CheckStatus }) {
 interface Props {
   report: ReadinessReport | null;
   busy?: boolean;
-  /** Currently selected actor/user id, recorded as the reviewer of a drift sign-off. */
-  reviewerId?: string;
+  /** Actor from the shared Active Role bar, recorded as the reviewer of a drift sign-off; null while the live Jira identity is unavailable. */
+  actor?: ActiveActor | null;
+  /** Demo mode helper: selects the Safety Officer persona in the Active Role bar. */
+  onSwitchToSafetyOfficer?: () => void;
   /** Records a supervisor drift review; resolves to an error message, or null on success. */
   onClearDrift?: (reason: string) => Promise<string | null>;
 }
@@ -45,14 +48,14 @@ const MIN_DRIFT_REASON = 10;
 const LIVE_BREACH_PREFIX = 'Live sensor breach';
 
 /** Four-layer "Swiss cheese" defense diagram. Statuses come straight from the deterministic readiness checks. */
-export function SwissCheese({ report, busy = false, reviewerId = '', onClearDrift }: Props) {
+export function SwissCheese({ report, busy = false, actor = null, onSwitchToSafetyOfficer, onClearDrift }: Props) {
   const [hover, setHover] = useState<CheckCode | null>(null);
   const [driftReason, setDriftReason] = useState('');
   const [driftError, setDriftError] = useState<string | null>(null);
   const submitDrift = async () => {
     if (!onClearDrift) return;
     if (driftReason.trim().length < MIN_DRIFT_REASON) return setDriftError(`Reason must be at least ${MIN_DRIFT_REASON} characters.`);
-    if (reviewerId.trim() === '') return setDriftError('No reviewer selected.');
+    if (actor === null) return setDriftError('No reviewer selected. Pick an identity in the Active Role bar.');
     setDriftError(null);
     const error = await onClearDrift(driftReason.trim());
     if (error === null) setDriftReason('');
@@ -163,7 +166,15 @@ export function SwissCheese({ report, busy = false, reviewerId = '', onClearDrif
                   </label>
                   {driftError && <p className="form-error" role="alert">{driftError}</p>}
                   <button type="submit" className="btn-primary" disabled={busy}>Clear Drift Hold</button>
-                  <span className="muted small">Reviewing as {reviewerId}</span>
+                  <span className="muted small">Reviewing as {actor?.label ?? 'no identity'}</span>
+                  {!isSafetyOfficer(actor) && (
+                    <span className="role-needed" data-testid="drift-role-needed">
+                      Requires Safety Officer role
+                      {actor?.mode !== 'LIVE_JIRA' && onSwitchToSafetyOfficer && (
+                        <button type="button" className="btn-link" onClick={onSwitchToSafetyOfficer}>Switch to Safety Officer</button>
+                      )}
+                    </span>
+                  )}
                 </form>
               )}
             </li>

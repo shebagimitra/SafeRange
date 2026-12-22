@@ -9,11 +9,14 @@ interface Props {
   busy: boolean;
   mock: boolean;
   onPreset: (id: PresetId) => void;
+  /** Custom tab: loads the saved custom plant, or opens the setup modal when none is saved yet. */
+  onCustom: () => void;
+  onAddData: () => void;
   onReadiness: () => void;
   onAudit: () => void;
 }
 
-export function Header({ state, busy, mock, onPreset, onReadiness, onAudit }: Props) {
+export function Header({ state, busy, mock, onPreset, onCustom, onAddData, onReadiness, onAudit }: Props) {
   const shift = state?.preset.activeShift;
   const sop = state?.preset.sop;
   const gap = shift && sop ? !sameVersion(shift.sopVersionUsed, sop.latestApprovedVersion) : false;
@@ -24,15 +27,20 @@ export function Header({ state, busy, mock, onPreset, onReadiness, onAudit }: Pr
         <p className="tagline">Catch the drift before the layers align.</p>
       </div>
       {mock && <span className="chip chip-mock">Mock mode</span>}
+      {!(state && shift && sop) && <button className="btn-add-data" disabled={busy} onClick={onAddData}>+ Add Your Data</button>}
       {state && shift && sop && (
         <>
           <div className="segmented" role="group" aria-label="Industry scenario">
             {PRESET_IDS.map((id) => (
-              <button key={id} disabled={busy} aria-pressed={state.preset.presetId === id} onClick={() => onPreset(id)}>
+              <button key={id} disabled={busy} aria-pressed={state.isCustomActive !== true && state.preset.presetId === id} onClick={() => onPreset(id)}>
                 {PRESET_LABELS[id]}
               </button>
             ))}
+            <button disabled={busy} aria-pressed={state.isCustomActive === true} onClick={onCustom} title={state.hasCustomScenario ? 'Load your saved custom plant' : 'No custom plant saved yet: opens setup'}>
+              Custom
+            </button>
           </div>
+          <button className="btn-add-data" disabled={busy} onClick={onAddData}>+ Add Your Data</button>
           <div className="pills">
             <span className="pill-batch" data-testid="active-batch">
               {shift.batchName} &middot; {shift.shiftId}

@@ -8,6 +8,7 @@ vi.mock('@forge/kvs', () => ({
   kvs: {
     get: vi.fn(async (key: string) => store.get(key)),
     set: vi.fn(async (key: string, value: unknown) => {
+      if (value === null || value === undefined) throw new TypeError('KVS rejects null/undefined');
       store.set(key, value);
     }),
     delete: vi.fn(async (key: string) => {
@@ -60,10 +61,12 @@ const RESOLVER_NAMES = [
   'getDashboardState',
   'injectSimulatedEvent',
   'loadCleanBaseline',
+  'loadCustomScenario',
   'loadDemoPreset',
   'logStepCheck',
   'requestWaiver',
   'runReadinessCheck',
+  'saveCustomScenario',
   'syncSopToConfluence',
   'triggerHeartbeatAudit',
 ];
@@ -86,7 +89,7 @@ beforeEach(() => {
 });
 
 describe('resolver registration', () => {
-  it('registers all fourteen dashboard resolver functions and no others', async () => {
+  it('registers all sixteen dashboard resolver functions and no others', async () => {
     await seedActivePreset();
     const settled = await Promise.allSettled(RESOLVER_NAMES.map((name) => definition(name)({ payload: {} })));
     for (const outcome of settled) {
@@ -359,7 +362,7 @@ describe('live sensor spike and supervisor drift sign-off through the Forge hand
     expect(held.status).toBe('HOLD');
     expect(drift(held)?.status).toBe('FAIL');
     expect(drift(held)?.summary).toContain(`Live sensor breach: step ${stepId} reading 96.5 exceeds safe limit`);
-    await expect(definition('acknowledgeDriftHold')({ payload: { shiftId, reviewerId: 'sup-1', reason: 'Looked at it, seems fine' } })).rejects.toMatchObject({ code: 'LIVE_SENSOR_BREACH' });
+    await expect(definition('acknowledgeDriftHold')({ payload: { shiftId, reviewerId: 'sup-1', reviewerRoles: ['SAFETY_OFFICER'], reason: 'Looked at it, seems fine' } })).rejects.toMatchObject({ code: 'LIVE_SENSOR_BREACH' });
     await definition('logStepCheck')({ payload: { shiftId, stepId, operatorId: 'op-9', sensorValue: 22.5 } });
     const cleared = await check();
     expect(cleared.status).toBe('PASS');
@@ -367,7 +370,41 @@ describe('live sensor spike and supervisor drift sign-off through the Forge hand
   });
   it('acknowledgeDriftHold validates its payload', async () => {
     await definition('loadCleanBaseline')({});
-    await expect(definition('acknowledgeDriftHold')({ payload: { shiftId: 'x', reviewerId: ' ', reason: 'long enough reason' } })).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
-    await expect(definition('acknowledgeDriftHold')({ payload: { shiftId: 'x', reviewerId: 'sup', reason: 'short' } })).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
+    await expect(definition('acknowledgeDriftHold')({ payload: { shiftId: 'x', reviewerId: ' ', reviewerRoles: ['SAFETY_OFFICER'], reason: 'long enough reason' } })).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
+    await expect(definition('acknowledgeDriftHold')({ payload: { shiftId: 'x', reviewerId: 'sup', reviewerRoles: ['SAFETY_OFFICER'], reason: 'short' } })).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
+  });
+});
+
+describe('custom plant resolvers through the Forge handler', () => {
+  const input = {
+    facilityName: 'Cold Storage Ammonia Plant',
+    batchName: 'Freezer Hall Evening Shift',
+    assetId: 'AMM-COMP-02',
+    assetName: 'Ammonia Compressor 02',
+    sensorName: 'Discharge pressure (psi)',
+    sensorUpperLimit: 250,
+    sopId: 'AMM-SOP-01',
+    sopTitle: 'Ammonia Compressor Shift Check',
+    sopVersionUsed: 'v1.0',
+    sopLatestVersion: 'v1.0',
+    baselineMode: 'CLEAN',
+    steps: [
+      { stepId: 'S1', title: 'Confirm compressor ID', dueOffsetMinutes: 60 },
+      { stepId: 'S2', title: 'Record discharge pressure', dueOffsetMinutes: 120 },
+    ],
+  };
+  it('saves, switches to chemical and back without losing the custom plant, and never stores null', async () => {
+    await expect(definition('loadCustomScenario')({})).rejects.toMatchObject({ code: 'CUSTOM_NOT_FOUND' });
+    await expect(definition('saveCustomScenario')({ payload: { ...input, assetId: 'bad id' } })).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
+    const saved = (await definition('saveCustomScenario')({ payload: input })) as { isCustomActive: boolean; preset: { activeShift: { shiftId: string } } };
+    expect(saved).toMatchObject({ isCustomActive: true, preset: { activeShift: { shiftId: 'AMM-COMP-02-01' } } });
+    const report = (await definition('runReadinessCheck')({ payload: { shiftId: 'AMM-COMP-02-01', assetId: 'AMM-COMP-02' } })) as { status: string };
+    expect(report.status).toBe('PASS');
+    const chem = (await definition('loadDemoPreset')({ payload: { presetId: 'chemical' } })) as { isCustomActive: boolean; hasCustomScenario: boolean };
+    expect(chem).toMatchObject({ isCustomActive: false, hasCustomScenario: true });
+    expect(store.has('preset:custom')).toBe(true);
+    const back = (await definition('loadCustomScenario')({})) as { isCustomActive: boolean; customStepTitles: Record<string, string> };
+    expect(back).toMatchObject({ isCustomActive: true, customStepTitles: { S1: 'Confirm compressor ID' } });
+    for (const [, value] of vi.mocked(kvs.set).mock.calls) expect(value ?? null).not.toBeNull();
   });
 });

@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as bridge from '../src/bridge';
@@ -646,6 +646,8 @@ describe('P7 judge polish', () => {
     await user.click(screen.getByRole('button', { name: /Adopt Latest SOP/ }));
     await waitFor(() => expect(screen.getByTestId('layer-SOP')).toHaveClass('layer-PASS'));
     expect(screen.getByTestId('layer-DRIFT')).not.toHaveClass('layer-PASS');
+    // Clearing a drift hold needs the Safety Officer role (matching waiver approval): pick it in the Active Role bar.
+    await user.click(screen.getByRole('button', { name: 'Safety Officer Approver' }));
     await user.type(screen.getByLabelText('Supervisor sign-off reason'), 'short');
     await user.click(screen.getByRole('button', { name: 'Clear Drift Hold' }));
     expect(await screen.findByText('Reason must be at least 10 characters.')).toBeInTheDocument();
@@ -657,7 +659,7 @@ describe('P7 judge polish', () => {
     for (const code of ['ASSET', 'SOP', 'DRIFT', 'TWG']) {
       expect(screen.getByTestId(`layer-${code}`)).toHaveClass('layer-PASS');
     }
-    expect(screen.getByText(/Drift reviewed & cleared by op-1: Trend reviewed with the shift lead/)).toBeInTheDocument();
+    expect(screen.getByText(/Drift reviewed & cleared by safety-officer-1: Trend reviewed with the shift lead/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Clear Drift Hold' })).not.toBeInTheDocument();
   });  it('names the deployed Rovo agent SafeRange Shift Reporter', async () => {
     render(<App />);
@@ -667,6 +669,204 @@ describe('P7 judge polish', () => {
   });
 });
 
+const EXAMPLE_JSON = JSON.stringify({
+  facilityName: 'Riverside Boiler House',
+  batchName: 'Night Boiler Round 12',
+  assetId: 'BOILER-03',
+  assetName: 'Boiler 3',
+  sensorName: 'Steam pressure (bar)',
+  sensorUpperLimit: 12,
+  sopId: 'SOP-BOILER-01',
+  sopTitle: 'Boiler Round Checks',
+  sopVersionUsed: 'v1.0',
+  sopLatestVersion: 'v1.0',
+  baselineMode: 'CLEAN',
+  steps: [
+    { stepId: 'S1', title: 'Check water level glass', dueOffsetMinutes: 30 },
+    { stepId: 'S2', title: 'Record steam pressure', dueOffsetMinutes: 90 },
+  ],
+});
+const active = () => screen.getByTestId('active-batch');
+
+describe('P8A active role bar', () => {
+  it('shows one Active Role bar under the header; Line Operator is blocked from clearing a drift hold (ROLE_REQUIRED), Safety Officer clears it to PASS', async () => {
+    const user = userEvent.setup();
+    const calls = spyBridge();
+    render(<App />);
+    await ready();
+    const bar = screen.getByTestId('active-role-bar');
+    expect(bar).toHaveTextContent('Active Role');
+    expect(screen.getByRole('button', { name: 'Line Operator', pressed: true })).toBeInTheDocument();
+    expect(screen.getAllByRole('group', { name: 'Demo actor' })).toHaveLength(1);
+    expect(screen.getByTestId('active-role-label')).toHaveTextContent('Acting as Line Operator');
+    await user.click(screen.getByRole('button', { name: /Adopt Latest SOP/ }));
+    await waitFor(() => expect(screen.getByTestId('layer-SOP')).toHaveClass('layer-PASS'));
+
+    expect(screen.getByTestId('drift-role-needed')).toHaveTextContent('Requires Safety Officer role');
+    await user.type(screen.getByLabelText('Supervisor sign-off reason'), 'Trend reviewed with the shift lead');
+    await user.click(screen.getByRole('button', { name: 'Clear Drift Hold' }));
+    expect(await screen.findByText(/Safety Officer required: .* to clear a drift hold\./)).toBeInTheDocument();
+    expect(screen.getByTestId('layer-DRIFT')).not.toHaveClass('layer-PASS');
+    expect(calls).toContain('acknowledgeDriftHold');
+
+    await user.click(within(screen.getByTestId('drift-role-needed')).getByRole('button', { name: 'Switch to Safety Officer' }));
+    expect(screen.getByRole('button', { name: 'Safety Officer Approver', pressed: true })).toBeInTheDocument();
+    expect(screen.getByTestId('active-role-label')).toHaveTextContent('Acting as Safety Officer');
+    expect(screen.queryByTestId('drift-role-needed')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Clear Drift Hold' }));
+    await waitFor(() => expect(screen.getByTestId('layer-DRIFT')).toHaveClass('layer-PASS'));
+    expect(screen.getByTestId('readiness-badge')).toHaveTextContent('PASS');
+    // The waiver panel follows the same actor.
+    expect(screen.getByText('Requesting as Safety Officer')).toBeInTheDocument();
+    // The only console.error line is the real C8 audit log of the ROLE_REQUIRED rejection.
+    const logged = (errorSpy.mock.calls as unknown[][]).map((c) => JSON.parse(String(c[0])) as { component: string; meta: { code: string } });
+    expect(logged.map((l) => [l.component, l.meta.code])).toEqual([['C8', 'ROLE_REQUIRED']]);
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('Live Jira Identity sends actorMode LIVE_JIRA with the drift review and never trusts client roles', async () => {
+    const user = userEvent.setup();
+    const sent: Record<string, unknown>[] = [];
+    spyBridge({
+      getCurrentActor: () => Promise.resolve({ accountId: 'acc-live-9', displayName: 'Ada Live', groups: ['safety-officers'], isSafetyOfficer: true }),
+      acknowledgeDriftHold: (payload) => {
+        sent.push(payload as Record<string, unknown>);
+        return bridge.invoke('runReadinessCheck', { shiftId: 'CHEM-107', assetId: 'CHEM-SKID-01' });
+      },
+    });
+    render(<App />);
+    await ready();
+    await user.click(screen.getByRole('button', { name: 'Live Jira Identity' }));
+    await waitFor(() => expect(screen.getByTestId('live-identity')).toHaveTextContent('Ada Live'));
+    expect(screen.queryByTestId('drift-role-needed')).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText('Supervisor sign-off reason'), 'Trend reviewed with the shift lead');
+    await user.click(screen.getByRole('button', { name: 'Clear Drift Hold' }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({ actorMode: 'LIVE_JIRA', reviewerId: 'acc-live-9', reviewerRoles: [] });
+  });
+});
+
+describe('P8A custom data onboarding', () => {
+  const openModal = async (user: ReturnType<typeof userEvent.setup>) => {
+    await user.click(screen.getByRole('button', { name: '+ Add Your Data' }));
+    return screen.findByRole('dialog', { name: 'Add Your Data' });
+  };
+
+  it('Guided Setup: suggests an Asset ID, validates, saves, shows custom step titles, survives Chemical and Custom round trips with zero console noise', async () => {
+    const user = userEvent.setup();
+    const calls = spyBridge();
+    render(<App />);
+    await ready();
+    const dialog = await openModal(user);
+
+    // Asset ID follows the equipment name until edited by hand.
+    await user.type(within(dialog).getByLabelText('Equipment name'), 'Boiler 3');
+    expect(within(dialog).getByLabelText('Asset ID')).toHaveValue('BOILER-03');
+
+    // Empty form: instant, readable feedback and no resolver call.
+    await user.click(within(dialog).getByRole('button', { name: 'Save and Load My Plant' }));
+    expect(await within(dialog).findByRole('alert', { name: 'Fix these fields' })).toHaveTextContent('facilityName');
+    expect(calls).not.toContain('saveCustomScenario');
+
+    await user.click(within(dialog).getByRole('button', { name: 'Fill Example (Cold Storage Ammonia Plant)' }));
+    expect(within(dialog).getByLabelText('Asset ID')).toHaveValue('AMM-COMP-02');
+    expect(within(dialog).getByRole('list', { name: 'Checklist steps' }).querySelectorAll('li')).toHaveLength(3);
+    await user.click(within(dialog).getByRole('button', { name: '+ Add Step' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Remove step 4' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Save and Load My Plant' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() => expect(active()).toHaveTextContent('Freezer Hall Evening Shift'));
+    await waitFor(() => expect(screen.getByTestId('readiness-badge')).toHaveTextContent('PASS'));
+    expect(screen.getByRole('button', { name: 'Custom', pressed: true })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Chemical', pressed: false })).toBeInTheDocument();
+    const items = within(screen.getByRole('list', { name: 'Shift checklist' })).getAllByRole('listitem');
+    expect(items).toHaveLength(3);
+    expect(items[1]).toHaveTextContent('S2');
+    expect(items[1]).toHaveTextContent('Record discharge pressure');
+    expect(screen.getByRole('option', { name: 'S3 \u00b7 Walk down ammonia leak detectors' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Chemical' }));
+    await waitFor(() => expect(active()).toHaveTextContent('Water Distillation Trainer Run 107'));
+    expect(screen.getByRole('button', { name: 'Custom', pressed: false })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Chemical', pressed: true })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /Walk down ammonia/ })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Custom' }));
+    await waitFor(() => expect(active()).toHaveTextContent('Freezer Hall Evening Shift'));
+    await waitFor(() => expect(screen.getByTestId('readiness-badge')).toHaveTextContent('PASS'));
+    expect(calls).toContain('loadCustomScenario');
+    expect(screen.getByRole('option', { name: 'S3 \u00b7 Walk down ammonia leak detectors' })).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('gate-verdict')).toHaveTextContent('BLOCKED'));
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('opens the setup modal from the Custom tab while nothing is saved', async () => {
+    const user = userEvent.setup();
+    const calls = spyBridge();
+    render(<App />);
+    await ready();
+    await user.click(screen.getByRole('button', { name: 'Custom' }));
+    expect(await screen.findByRole('dialog', { name: 'Add Your Data' })).toBeInTheDocument();
+    expect(calls).not.toContain('loadCustomScenario');
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('Import JSON: shows the Rovo prompt helpers, live validation and a preview, then loads the plant', async () => {
+    const user = userEvent.setup();
+    spyBridge();
+    render(<App />);
+    await ready();
+    const dialog = await openModal(user);
+    await user.click(within(dialog).getByRole('tab', { name: 'Import JSON (Drafted with Rovo)' }));
+    expect(within(dialog).getByRole('button', { name: 'Copy Rovo Setup Prompt' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Open Rovo' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Load Into SafeRange' })).toBeDisabled();
+
+    const box = within(dialog).getByLabelText('Setup JSON');
+    fireEvent.change(box, { target: { value: '{ not json' } });
+    expect(await within(dialog).findByText(/not valid JSON/)).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Load Into SafeRange' })).toBeDisabled();
+
+    fireEvent.change(box, { target: { value: JSON.stringify({ ...JSON.parse(EXAMPLE_JSON), assetId: 'boiler 3', sensorUpperLimit: 0 }) } });
+    expect(await within(dialog).findByRole('alert', { name: 'Fix these fields' })).toHaveTextContent('assetId');
+    expect(within(dialog).getByRole('alert', { name: 'Fix these fields' })).toHaveTextContent('sensorUpperLimit');
+    expect(within(dialog).getByRole('button', { name: 'Load Into SafeRange' })).toBeDisabled();
+
+    fireEvent.change(box, { target: { value: EXAMPLE_JSON } });
+    const preview = await within(dialog).findByTestId('custom-preview');
+    expect(preview).toHaveTextContent('Riverside Boiler House');
+    expect(preview).toHaveTextContent('Steam pressure (bar), safe limit 12');
+    expect(preview).toHaveTextContent('S2 Record steam pressure (+90 min)');
+    await user.click(within(dialog).getByRole('button', { name: 'Load Into SafeRange' }));
+
+    await waitFor(() => expect(active()).toHaveTextContent('Night Boiler Round 12'));
+    await waitFor(() => expect(screen.getByTestId('readiness-badge')).toHaveTextContent('PASS'));
+    const items = within(screen.getByRole('list', { name: 'Shift checklist' })).getAllByRole('listitem');
+    expect(items[0]).toHaveTextContent('Check water level glass');
+    expect(document.body.textContent).not.toMatch(/AI clearance/i);
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('shows a friendly error and keeps the modal open when the backend rejects the data', async () => {
+    const user = userEvent.setup();
+    spyBridge();
+    render(<App />);
+    await ready();
+    const dialog = await openModal(user);
+    await user.click(within(dialog).getByRole('button', { name: 'Fill Example (Cold Storage Ammonia Plant)' }));
+    const id = within(dialog).getByLabelText('Asset ID');
+    await user.clear(id);
+    await user.type(id, 'chem-skid-01');
+    await user.click(within(dialog).getByRole('button', { name: 'Save and Load My Plant' }));
+    expect(await within(dialog).findByTestId('custom-server-error')).toHaveTextContent('Asset ID is reserved');
+    expect(screen.getByRole('dialog', { name: 'Add Your Data' })).toBeInTheDocument();
+    expect(active()).toHaveTextContent('Water Distillation Trainer Run 107');
+  });
+});
 // Resets the module registry, so it runs last: the mock bridge state of earlier tests is no longer needed.
 describe('openRovoAgent (live bridge)', () => {
   it('openRovoAgent opens the SafeRange agent with no prompt field', async () => {

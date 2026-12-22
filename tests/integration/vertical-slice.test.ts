@@ -89,6 +89,7 @@ function createHarness(startIso: string): Harness {
     storage: {
       get: (key) => Promise.resolve(structuredClone(store.get(key))),
       set: (key, value) => {
+        if (value === null || value === undefined) throw new TypeError('KVS rejects null/undefined');
         store.set(key, structuredClone(value));
         return Promise.resolve();
       },

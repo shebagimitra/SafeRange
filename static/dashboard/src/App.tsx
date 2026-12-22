@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { invoke, MOCK_MODE, openLink } from './bridge';
+import { ActiveRoleBar, useActiveRole, type ActiveActor } from './components/ActiveRoleBar';
 import { Checklist } from './components/Checklist';
 import { TelemetryPanel, hbKey } from './components/Charts';
 import { Equipment } from './components/Equipment';
@@ -9,8 +10,9 @@ import { Launchpad } from './components/Launchpad';
 import { RovoPanel } from './components/RovoPanel';
 import { Sandbox, describeEvent, sandboxCards, type ActivityEntry, type SandboxCard } from './components/Sandbox';
 import { SwissCheese } from './components/SwissCheese';
-import { DEMO_ACTORS, Waivers, type WaiverActor } from './components/Waivers';
-import type { DashboardState, PresetId, ReadinessReport, ValidationDecision } from './types';
+import { CustomSetupModal } from './components/CustomSetupModal';
+import { Waivers } from './components/Waivers';
+import type { CustomScenarioInput, DashboardState, PresetId, ReadinessReport, ValidationDecision } from './types';
 import { errorMessage, formatVersion, friendlyError, isPresetNotFound, sameVersion, timeStamp } from './util';
 
 type TwgLink = ReadinessReport['twgLinks'][number];
@@ -36,8 +38,8 @@ export function App() {
   const [gate, setGate] = useState<ValidationDecision | null>(null);
   const [gateError, setGateError] = useState<string | null>(null);
   const [gateNonce, setGateNonce] = useState(0);
-  const [reviewerId, setReviewerId] = useState(DEMO_ACTORS[0]?.id ?? '');
-  const onActorChange = useCallback((id: string | null) => setReviewerId(id ?? ''), []);
+  const role = useActiveRole();
+  const [showCustom, setShowCustom] = useState(false);
 
   const run = useCallback(async (action: () => Promise<void>) => {
     setBusy(true);
@@ -124,7 +126,7 @@ export function App() {
     }
   };
 
-  const requestWaiver = (stepId: string, reason: string, actor: WaiverActor) =>
+  const requestWaiver = (stepId: string, reason: string, actor: ActiveActor) =>
     waiverAction(async () => {
       if (!shift) return;
       const created = await invoke('requestWaiver', { shiftId: shift.shiftId, stepId, reason, requestedBy: actor.id, actorMode: actor.mode });
@@ -133,7 +135,7 @@ export function App() {
       setToast({ kind: 'info', title: 'Waiver requested', text: `${created.waiverId} is PENDING until a second person approves it.` });
     });
 
-  const approveWaiver = (waiverId: string, durationMinutes: number, actor: WaiverActor) =>
+  const approveWaiver = (waiverId: string, durationMinutes: number, actor: ActiveActor) =>
     waiverAction(async () => {
       if (!shift) return;
       const updated = await invoke('approveWaiver', { shiftId: shift.shiftId, waiverId, approverId: actor.id, approverRoles: actor.mode === 'LIVE_JIRA' ? [] : actor.roles, durationMinutes, actorMode: actor.mode });
@@ -157,6 +159,40 @@ export function App() {
       setToast({ kind: 'ok', title: 'Scenario loaded', text: `${batchName}: readiness check returned ${result.status.replace('_', ' ')}.` });
     });
 
+  /** Custom tab: re-activates the saved plant (re-anchored to now), or opens the setup modal when none is saved. */
+  const openCustom = () => {
+    if (state?.hasCustomScenario !== true) return setShowCustom(true);
+    void run(async () => {
+      const next = await invoke('loadCustomScenario');
+      await showCustomState(next, 'Custom plant loaded');
+    });
+  };
+  const showCustomState = async (next: DashboardState, title: string) => {
+    setState(next);
+    setReport(null);
+    setHighlight(null);
+    setInspected(null);
+    setNeedsOnboarding(false);
+    setGateNonce((n) => n + 1);
+    const { shiftId, assetId, batchName } = next.preset.activeShift;
+    addLog(`${title}: ${next.customFacilityName ?? ''} ${batchName} (${shiftId})`.replace('  ', ' '));
+    const result = await refreshReadiness(shiftId, assetId);
+    setToast({ kind: 'ok', title, text: `${batchName}: readiness check returned ${result.status.replace('_', ' ')}. The supervisor decides.` });
+  };
+  /** Saves the user's plant. Resolves to an error text, or null on success. */
+  const saveCustom = async (input: CustomScenarioInput): Promise<string | null> => {
+    setBusy(true);
+    try {
+      const next = await invoke('saveCustomScenario', input);
+      setShowCustom(false);
+      await showCustomState(next, 'Custom plant saved');
+      return null;
+    } catch (err) {
+      return friendlyError(errorMessage(err)).text;
+    } finally {
+      setBusy(false);
+    }
+  };
   const runReadiness = () =>
     run(async () => {
       if (!shift) return;
@@ -193,7 +229,7 @@ export function App() {
   /** Judge Sandbox starting point: every layer green so each injected fault visibly changes one layer. */
   const loadBaseline = () =>
     run(async () => {
-      const next = await invoke('loadCleanBaseline', { presetId: state?.preset.presetId ?? 'chemical' });
+      const next = await invoke('loadCleanBaseline', state?.isCustomActive === true ? undefined : { presetId: state?.preset.presetId ?? 'chemical' });
       setState(next);
       setReport(null);
       setHighlight(null);
@@ -220,13 +256,16 @@ export function App() {
     if (!shift) return null;
     setBusy(true);
     try {
-      const next = await invoke('acknowledgeDriftHold', { shiftId: shift.shiftId, reviewerId, reason });
+      const actor = role.actor;
+      if (actor === null) return 'No reviewer selected. Pick an identity in the Active Role bar.';
+      const next = await invoke('acknowledgeDriftHold', { shiftId: shift.shiftId, reviewerId: actor.id, reviewerRoles: actor.mode === 'LIVE_JIRA' ? [] : actor.roles, reason, actorMode: actor.mode });
       setReport(next);
-      addLog(`Drift hold reviewed and cleared by ${reviewerId}: ${reason}`);
+      addLog(`Drift hold reviewed and cleared by ${actor.id}: ${reason}`);
       setToast({ kind: 'ok', title: 'Drift review recorded', text: `Readiness check shows ${next.status.replace('_', ' ')}. The supervisor decides.` });
       return null;
     } catch (err) {
-      return friendlyError(errorMessage(err)).text;
+      const friendly = friendlyError(errorMessage(err));
+      return friendly.code === 'ROLE_REQUIRED' ? 'Safety Officer required: Switch to Safety Officer (or a Jira safety-officers member) to clear a drift hold.' : friendly.text;
     } finally {
       setBusy(false);
     }
@@ -261,7 +300,8 @@ export function App() {
 
   return (
     <div className="app">
-      <Header state={state} busy={busy} mock={MOCK_MODE} onPreset={(id) => void loadPreset(id)} onReadiness={() => void runReadiness()} onAudit={() => void runAudit()} />
+      <Header state={state} busy={busy} mock={MOCK_MODE} onPreset={(id) => void loadPreset(id)} onCustom={openCustom} onAddData={() => setShowCustom(true)} onReadiness={() => void runReadiness()} onAudit={() => void runAudit()} />
+      {state && <ActiveRoleBar role={role} />}
       <main className="content">
         {error && (
           <div role="alert" className="banner">
@@ -307,15 +347,15 @@ export function App() {
               </div>
             )}
             <div className="grid-main">
-              <SwissCheese report={report} busy={busy} reviewerId={reviewerId} onClearDrift={clearDriftHold} />
+              <SwissCheese report={report} busy={busy} actor={role.actor} onSwitchToSafetyOfficer={role.switchToSafetyOfficer} onClearDrift={clearDriftHold} />
               <TwgLinkList links={links} onInspect={setInspected} busy={busy} onPublishSop={() => void publishSop()} />
             </div>
             <TelemetryPanel state={state} highlightKey={highlight} />
             <div className="grid-two">
-              <Checklist shift={shift} changedStepIds={state.preset.sop.changedStepIds} busy={busy} sensorLimit={sensorLimit} onSignOff={signOff} />
+              <Checklist shift={shift} changedStepIds={state.preset.sop.changedStepIds} busy={busy} sensorLimit={sensorLimit} stepTitles={state.customStepTitles} onSignOff={signOff} />
               <Equipment assets={state.preset.assets} activeAssetId={shift.assetId} />
             </div>
-            <Waivers shift={shift} waivers={state.waivers} gate={gate} gateError={gateError} busy={busy} onRecheck={() => setGateNonce((n) => n + 1)} onRequest={requestWaiver} onApprove={approveWaiver} onActorChange={onActorChange} />
+            <Waivers shift={shift} waivers={state.waivers} gate={gate} gateError={gateError} busy={busy} onRecheck={() => setGateNonce((n) => n + 1)} onRequest={requestWaiver} onApprove={approveWaiver} actor={role.actor} stepTitles={state.customStepTitles} />
             <div className="grid-two">
               <Sandbox cards={sandboxCards(state)} log={log} busy={busy} onInject={(c) => void inject(c)} onBaseline={() => void loadBaseline()} />
               <RovoPanel
@@ -329,6 +369,7 @@ export function App() {
           </>
         )}
       </main>
+      {showCustom && <CustomSetupModal busy={busy} onClose={() => setShowCustom(false)} onSubmit={saveCustom} />}
       {inspected && state && <EvidenceInspector link={inspected} preset={state.preset} onClose={closeInspector} />}
     </div>
   );

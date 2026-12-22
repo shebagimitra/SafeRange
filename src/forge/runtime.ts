@@ -40,6 +40,9 @@ export function createKvsStorage(): StorageAdapter {
   return {
     get: (key) => kvs.get(key),
     set: async (key, value) => {
+      if (value === null || value === undefined) {
+        throw new TypeError(`refusing to store  at ; use delete`);
+      }
       await kvs.set(key, value);
     },
     delete: async (key) => {
