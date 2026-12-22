@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as bridge from '../src/bridge';
 import { App } from '../src/App';
 import { ErrorBoundary } from '../src/components/ErrorBoundary';
-import { mockStageDraft, resetMock } from '../src/mockBridge';
+import { mockLogObservation, mockStageDraft, resetMock } from '../src/mockBridge';
 import type { PresetId, ResolverName } from '../src/types';
 import { formatVersion, friendlyError, isDemoUrl } from '../src/util';
 
@@ -1040,6 +1040,35 @@ describe('P8.2 crash regression', () => {
     expect(screen.queryByTestId('error-boundary')).not.toBeInTheDocument();
   });
 });// Resets the module registry, so it runs last: the mock bridge state of earlier tests is no longer needed.
+// Placed before the openRovoAgent test: that test calls vi.resetModules(), after which the app talks to a different mockBridge instance than this file imports.
+describe('P8.2 Rovo field observation: equipment hold', () => {
+  it('an OUT_OF_SERVICE Equipment breach shows Verify Equipment Ready, blocks Line Operator, and heals to PASS for the Safety Officer', async () => {
+    const user = userEvent.setup();
+    const calls = spyBridge();
+    render(<App />);
+    await ready();
+    await mockLogObservation({ observationType: 'EQUIPMENT_HOLD', note: 'Pump seal leaking, taken offline' });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Run Readiness Check' })).toBeEnabled());
+    await user.click(screen.getByRole('button', { name: 'Run Readiness Check' }));
+    await waitFor(() => expect(screen.getByTestId('layer-ASSET')).toHaveClass('layer-FAIL'));
+    expect(screen.getByTestId('readiness-badge')).toHaveTextContent('HOLD');
+    expect(screen.getByTestId('equipment-role-needed')).toHaveTextContent('Requires Safety Officer role');
+    await user.type(screen.getByLabelText('Equipment verification reason'), 'Seal replaced and pressure tested');
+    await user.click(screen.getByRole('button', { name: 'Verify Equipment Ready' }));
+    expect(await screen.findByText(/Safety Officer required: .* to verify equipment ready\./)).toBeInTheDocument();
+    expect(screen.getByTestId('layer-ASSET')).toHaveClass('layer-FAIL');
+    expect(calls).toContain('clearEquipmentHold');
+
+    await user.click(within(screen.getByTestId('equipment-role-needed')).getByRole('button', { name: 'Switch to Safety Officer' }));
+    expect(screen.queryByTestId('equipment-role-needed')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Verify Equipment Ready' }));
+    await waitFor(() => expect(screen.getByTestId('layer-ASSET')).toHaveClass('layer-PASS'));
+    expect(screen.queryByRole('button', { name: 'Verify Equipment Ready' })).not.toBeInTheDocument();
+    const logged = (errorSpy.mock.calls as unknown[][]).map((c) => JSON.parse(String(c[0])) as { component: string; meta: { code: string } });
+    expect(logged.map((l) => [l.component, l.meta.code])).toEqual([['C8', 'ROLE_REQUIRED']]);
+  });
+});
+
 describe('openRovoAgent (live bridge)', () => {
   it('openRovoAgent opens the SafeRange agent with no prompt field', async () => {
     const open = vi.fn().mockResolvedValue(undefined);

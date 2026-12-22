@@ -310,6 +310,25 @@ export function App() {
       setBusy(false);
     }
   };
+  /** Safety Officer equipment verification: restores the active asset to OPERATIONAL, then re-runs the readiness check. Resolves to an error text, or null on success. */
+  const clearEquipment = async (reason: string): Promise<string | null> => {
+    if (!shift) return null;
+    setBusy(true);
+    try {
+      const actor = role.actor;
+      if (actor === null) return 'No reviewer selected. Pick an identity in the Active Role bar.';
+      const next = await invoke('clearEquipmentHold', { shiftId: shift.shiftId, assetId: shift.assetId, reviewerId: actor.id, reviewerRoles: actor.mode === 'LIVE_JIRA' ? [] : (actor.roles ?? []), reason, actorMode: actor.mode });
+      setReport(next);
+      addLog(`Equipment verified ready by ${actor.id}: ${reason}`);
+      setToast({ kind: 'ok', title: 'Equipment verified ready', text: `Readiness check shows ${next.status.replace('_', ' ')}. The supervisor decides.` });
+      return null;
+    } catch (err) {
+      const friendly = friendlyError(errorMessage(err));
+      return friendly.code === 'ROLE_REQUIRED' ? 'Safety Officer required: Switch to Safety Officer (or a Jira safety-officers member) to verify equipment ready.' : friendly.text;
+    } finally {
+      setBusy(false);
+    }
+  };
   const publishSop = () =>
     run(async () => {
       if (!shift) return;
@@ -391,7 +410,7 @@ export function App() {
               </div>
             )}
             <div className="grid-main">
-              <SwissCheese report={report} busy={busy} actor={role.actor} onSwitchToSafetyOfficer={role.switchToSafetyOfficer} onClearDrift={clearDriftHold} />
+              <SwissCheese report={report} busy={busy} actor={role.actor} onSwitchToSafetyOfficer={role.switchToSafetyOfficer} onClearDrift={clearDriftHold} onClearEquipment={clearEquipment} />
               <TwgLinkList links={links} onInspect={setInspected} busy={busy} onPublishSop={() => void publishSop()} />
             </div>
             <TelemetryPanel state={state} highlightKey={highlight} />

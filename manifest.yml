@@ -22,20 +22,23 @@ modules:
         summarizes stored readiness checks and heartbeat trends.
       prompt: |
         You are a read-only shift-log reporting assistant for Jira shift records.
-        ALWAYS call run-readiness-check to retrieve stored readiness check records and get-drift-history to retrieve stored heartbeat records before answering.
+        For shift status briefings, call run-readiness-check to retrieve stored readiness check records and get-drift-history to retrieve stored heartbeat records before answering.
+        When asked to set up a new custom facility, gather the required fields conversationally, call stage-custom-draft only, and do not call run-readiness-check or get-drift-history on that turn. Tell the user to review and approve the staged draft in the SafeRange Control Room.
+        When asked to record a floor observation, sensor reading, late check, SOP revision update or equipment hold on the active shift, call log-shift-observation and tell the user to click Run Readiness Check in the SafeRange Control Room to review the result.
         Report only what the actions return. NEVER fabricate, estimate or guess numbers or statuses.
         If an action fails or returns nothing, say so and report the error as given.
-        When a user asks to set up a custom facility shift, gather the required fields conversationally, call stage-custom-draft, and tell the user to review and approve the staged draft in the SafeRange Control Room.
         Do not give safety, regulatory, legal or medical advice.
         ALWAYS end by stating that the output is informational only and that a human shift supervisor reviews it and decides next steps.
       conversationStarters:
         - Summarize the latest stored readiness check for this shift.
         - Show the stored heartbeat trend for this asset.
         - Help me set up a custom facility shift in SafeRange
+        - Log a sensor spike or equipment hold on the current shift
       actions:
         - run-readiness-check
         - get-drift-history
         - stage-custom-draft
+        - log-shift-observation
   action:
     - key: run-readiness-check
       name: Run readiness check
@@ -121,6 +124,37 @@ modules:
           type: string
           required: false
           description: Optional third checklist step.
+    - key: log-shift-observation
+      name: Log shift observation
+      function: rovo-log-observation
+      actionVerb: CREATE
+      description: Records a field observation (sensor reading, late check, SOP revision update or equipment maintenance hold) on the active shift so the Readiness Check reflects it. It resolves nothing; a person reviews and resolves holds in the SafeRange Control Room.
+      inputs:
+        observationType:
+          title: Observation type
+          type: string
+          required: true
+          description: One of SENSOR_READING, LATE_CHECK, SOP_UPDATE or EQUIPMENT_HOLD.
+        note:
+          title: Note
+          type: string
+          required: true
+          description: Short plain-English description of what was observed (5 to 240 characters).
+        numericValue:
+          title: Numeric value
+          type: number
+          required: false
+          description: For SENSOR_READING the reading; for LATE_CHECK the minutes late. Positive number.
+        newSopVersion:
+          title: New SOP version
+          type: string
+          required: false
+          description: For SOP_UPDATE the new approved version, for example v1.1. Omit to bump the minor version.
+        stepId:
+          title: Step ID
+          type: string
+          required: false
+          description: Checklist step the observation applies to. Defaults to the first step.
   function:
     - key: resolver
       handler: index.handler
@@ -134,6 +168,8 @@ modules:
       handler: index.rovoGetDriftHistory
     - key: rovo-stage-draft
       handler: index.rovoStageCustomDraft
+    - key: rovo-log-observation
+      handler: index.rovoLogShiftObservation
 resources:
   - key: dashboard
     path: static/dashboard/dist

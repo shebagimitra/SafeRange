@@ -321,6 +321,19 @@ describe('LIVE_JIRA actor mode in src/index.ts', () => {
       mocks.requestJira.mockResolvedValue(reply({}, 500));
       await expect(invoke('acknowledgeDriftHold', { shiftId, reviewerId: 'x', reviewerRoles: ['SAFETY_OFFICER'], reason, actorMode: 'LIVE_JIRA' })).rejects.toThrow(/JIRA_IDENTITY_FAILED/);
     });
+    it('clearEquipmentHold ignores spoofed client roles in LIVE_JIRA mode, and uses the Jira group for a real safety officer', async () => {
+      const shiftId = await seedShift();
+      const state = (await invoke('getDashboardState')) as { preset: { activeShift: { assetId: string } } };
+      const assetId = state.preset.activeShift.assetId;
+      await invoke('loadCleanBaseline', {});
+      const payload = { shiftId, assetId, reviewerId: 'spoofed-officer', reviewerRoles: ['SAFETY_OFFICER'], reason, actorMode: 'LIVE_JIRA' };
+      jiraAs(['jira-users']);
+      await expect(invoke('clearEquipmentHold', payload)).rejects.toThrow(/ROLE_REQUIRED/);
+      jiraAs(['safety-officers']);
+      await expect(invoke('clearEquipmentHold', { ...payload, reviewerRoles: [] })).resolves.toMatchObject({ humanActionRequired: true });
+      mocks.requestJira.mockResolvedValue(reply({}, 500));
+      await expect(invoke('clearEquipmentHold', payload)).rejects.toThrow(/JIRA_IDENTITY_FAILED/);
+    });
     it('passes DEMO_ACTOR and omitted modes through without calling Jira', async () => {
       const shiftId = await seedShift();
       mocks.requestJira.mockImplementation(async () => reply({ issues: [] }));

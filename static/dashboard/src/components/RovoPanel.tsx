@@ -46,7 +46,7 @@ export function RovoPanel({ batchName, shiftId, onCopied, onCheckDraft }: Props)
     <section className="panel" aria-labelledby="rovo-h">
       <div className="panel-head"><h2 id="rovo-h">Ask SafeRange (Rovo)</h2></div>
       <p>
-        Click <strong>Open SafeRange in Rovo</strong> to chat freely with <strong>SafeRange Shift Reporter</strong>. The chat opens empty, so type any question you like.
+        Click <strong>Open SafeRange in Rovo</strong> to chat with <strong>SafeRange Shift Reporter</strong>. Ask Rovo to <strong>brief the shift</strong>, <strong>set up a custom facility</strong>, or <strong>log a live field observation</strong> (sensor reading, late check, SOP update or equipment hold), then click <strong>Run Readiness Check</strong> to see the layers update.
       </p>
       <button className="btn-primary" onClick={() => void launch()}>Open SafeRange in Rovo</button>
       <p className="muted small">Optional suggested question: use <strong>Copy Prompt</strong> beside it, then paste it into the Rovo chat.</p>

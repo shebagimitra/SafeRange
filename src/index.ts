@@ -2,7 +2,7 @@
  * PURPOSE: Forge runtime entrypoint. Registers the dashboard resolver and exports the validator, trigger and Rovo action functions named in manifest.yml.
  * INPUT: Forge invocation payloads and events (resolver { payload }, Rovo action inputs, Jira validator event, scheduled trigger).
  * OUTPUT: Resolver definitions and thin wrappers that return exactly what the matching src/handlers/* function returns.
- * CALLED BY: Forge runtime via manifest.yml function handlers (index.handler, index.shiftWorkflowValidator, index.heartbeatTrigger, index.rovoRunReadinessCheck, index.rovoGetDriftHistory).
+ * CALLED BY: Forge runtime via manifest.yml function handlers (index.handler, index.shiftWorkflowValidator, index.heartbeatTrigger, index.rovoRunReadinessCheck, index.rovoGetDriftHistory, index.rovoLogShiftObservation).
  * CALLS: @forge/resolver, src/handlers/{resolvers,rovo,trigger}.ts, src/forge/{runtime,jiraClient}.ts. No business logic here.
  * IF IT BREAKS CHECK: tests/handlers/forge-entry.test.ts and manifest.yml function names.
  */
@@ -23,6 +23,7 @@ import {
   acknowledgeLatestSop,
   approveWaiver,
   checkWorkflowGate,
+  clearEquipmentHold,
   dismissStagedDraft,
   getDashboardState,
   getStagedDraft,
@@ -30,6 +31,7 @@ import {
   loadCleanBaseline,
   loadCustomScenario,
   loadDemoPreset,
+  logShiftObservation,
   logStepCheck,
   requestWaiver,
   saveCustomScenario,
@@ -148,6 +150,9 @@ resolver.define('acknowledgeLatestSop', ({ payload }: ResolverRequest) => acknow
 resolver.define('acknowledgeDriftHold', async ({ payload }: ResolverRequest) =>
   acknowledgeDriftHold(createHandlerDeps(), await applyActorMode(payload, (actor) => ({ reviewerId: actor.accountId, reviewerRoles: actor.isSafetyOfficer ? ['SAFETY_OFFICER'] : [] }))),
 );
+resolver.define('clearEquipmentHold', async ({ payload }: ResolverRequest) =>
+  clearEquipmentHold(createHandlerDeps(), await applyActorMode(payload, (actor) => ({ reviewerId: actor.accountId, reviewerRoles: actor.isSafetyOfficer ? ['SAFETY_OFFICER'] : [] }))),
+);
 resolver.define('saveCustomScenario', ({ payload }: ResolverRequest) => saveCustomScenario(createHandlerDeps(), payload));
 resolver.define('getStagedDraft', () => getStagedDraft(createHandlerDeps()));
 resolver.define('dismissStagedDraft', () => dismissStagedDraft(createHandlerDeps()));
@@ -179,6 +184,15 @@ export async function rovoStageCustomDraft(payload?: unknown): ReturnType<typeof
   return stageCustomDraft(createHandlerDeps(), payload);
 }
 
+/**
+ * Rovo action log-shift-observation: records a field observation (sensor reading, late check, SOP revision, equipment hold) on the active shift. Resolution stays with humans in the Control Room.
+ * IN: payload: unknown (flat primitives, see logShiftObservation).
+ * OUT: { recorded: true, observationType, assetId, shiftId, readinessStatus, summary }.
+ * FAILS-WITH: SafeRangeError from the C8 handler (PAYLOAD_INVALID, PRESET_NOT_FOUND, STEP_NOT_FOUND, STORAGE_FAILED).
+ */
+export async function rovoLogShiftObservation(payload?: unknown): ReturnType<typeof logShiftObservation> {
+  return logShiftObservation(createHandlerDeps(), payload);
+}
 /**
  * Rovo action get-drift-history.
  * IN: payload: unknown ({ assetId? }; an absent assetId defaults to the active preset's asset).

@@ -43,12 +43,14 @@ interface Props {
   onSwitchToSafetyOfficer?: () => void;
   /** Records a supervisor drift review; resolves to an error message, or null on success. */
   onClearDrift?: (reason: string) => Promise<string | null>;
+  /** Safety Officer verification that out-of-service equipment is ready again; resolves to an error message, or null on success. */
+  onClearEquipment?: (reason: string) => Promise<string | null>;
 }
 const MIN_DRIFT_REASON = 10;
 const LIVE_BREACH_PREFIX = 'Live sensor breach';
 
 /** Four-layer "Swiss cheese" defense diagram. Statuses come straight from the deterministic readiness checks. */
-export function SwissCheese({ report, busy = false, actor = null, onSwitchToSafetyOfficer, onClearDrift }: Props) {
+export function SwissCheese({ report, busy = false, actor = null, onSwitchToSafetyOfficer, onClearDrift, onClearEquipment }: Props) {
   const [hover, setHover] = useState<CheckCode | null>(null);
   const [driftReason, setDriftReason] = useState('');
   const [driftError, setDriftError] = useState<string | null>(null);
@@ -60,6 +62,17 @@ export function SwissCheese({ report, busy = false, actor = null, onSwitchToSafe
     const error = await onClearDrift(driftReason.trim());
     if (error === null) setDriftReason('');
     else setDriftError(error);
+  };
+  const [equipReason, setEquipReason] = useState('');
+  const [equipError, setEquipError] = useState<string | null>(null);
+  const submitEquip = async () => {
+    if (!onClearEquipment) return;
+    if (equipReason.trim().length < MIN_DRIFT_REASON) return setEquipError(`Reason must be at least ${MIN_DRIFT_REASON} characters.`);
+    if (actor === null) return setEquipError('No reviewer selected. Pick an identity in the Active Role bar.');
+    setEquipError(null);
+    const error = await onClearEquipment(equipReason.trim());
+    if (error === null) setEquipReason('');
+    else setEquipError(error);
   };
   const statusOf = (code: CheckCode): CheckStatus | null => report?.checks.find((c) => c.code === code)?.status ?? null;
   const summaryOf = (code: CheckCode): string => report?.checks.find((c) => c.code === code)?.summary ?? 'Not evaluated yet.';
@@ -143,6 +156,7 @@ export function SwissCheese({ report, busy = false, actor = null, onSwitchToSafe
           const status = statusOf(layer.code);
           const liveBreach = layer.code === 'DRIFT' && status === 'FAIL' && summaryOf('DRIFT').includes(LIVE_BREACH_PREFIX);
           const canReview = layer.code === 'DRIFT' && (status === 'WARN' || status === 'FAIL') && !liveBreach && onClearDrift !== undefined;
+          const canVerifyEquipment = layer.code === 'ASSET' && status === 'FAIL' && summaryOf('ASSET').includes('OUT_OF_SERVICE') && onClearEquipment !== undefined;
           return (
             <li key={layer.code} className={`layer-card ${status ? `lc-${status}` : ''} ${hover === layer.code ? 'active' : ''}`}>
               <div className="lc-top">
@@ -169,6 +183,32 @@ export function SwissCheese({ report, busy = false, actor = null, onSwitchToSafe
                   <span className="muted small">Reviewing as {actor?.label ?? 'no identity'}</span>
                   {!isSafetyOfficer(actor) && (
                     <span className="role-needed" data-testid="drift-role-needed">
+                      Requires Safety Officer role
+                      {actor?.mode !== 'LIVE_JIRA' && onSwitchToSafetyOfficer && (
+                        <button type="button" className="btn-link" onClick={onSwitchToSafetyOfficer}>Switch to Safety Officer</button>
+                      )}
+                    </span>
+                  )}
+                </form>
+              )}
+              {canVerifyEquipment && (
+                <form
+                  className="drift-review"
+                  aria-label="Verify Equipment Ready"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void submitEquip();
+                  }}
+                >
+                  <label>
+                    <span className="visually-hidden">Equipment verification reason</span>
+                    <input value={equipReason} onChange={(e) => setEquipReason(e.target.value)} placeholder="Equipment verification reason (min 10 chars)" aria-label="Equipment verification reason" autoComplete="off" />
+                  </label>
+                  {equipError && <p className="form-error" role="alert">{equipError}</p>}
+                  <button type="submit" className="btn-primary" disabled={busy}>Verify Equipment Ready</button>
+                  <span className="muted small">Verifying as {actor?.label ?? 'no identity'}</span>
+                  {!isSafetyOfficer(actor) && (
+                    <span className="role-needed" data-testid="equipment-role-needed">
                       Requires Safety Officer role
                       {actor?.mode !== 'LIVE_JIRA' && onSwitchToSafetyOfficer && (
                         <button type="button" className="btn-link" onClick={onSwitchToSafetyOfficer}>Switch to Safety Officer</button>

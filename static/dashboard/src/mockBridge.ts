@@ -12,6 +12,7 @@ import {
   acknowledgeLatestSop,
   approveWaiver,
   checkWorkflowGate,
+  clearEquipmentHold,
   dismissStagedDraft,
   getDashboardState,
   getStagedDraft,
@@ -19,6 +20,7 @@ import {
   loadCleanBaseline,
   loadCustomScenario,
   loadDemoPreset,
+  logShiftObservation,
   logStepCheck,
   requestWaiver,
   runReadinessCheck,
@@ -65,6 +67,10 @@ export async function mockStageDraft(payload: unknown): Promise<unknown> {
   return stageCustomDraft(await ensureDeps(), payload);
 }
 
+/** Test and demo helper standing in for the Rovo action log-shift-observation: records a field observation in the mock storage (never resolves anything). */
+export async function mockLogObservation(payload: unknown): Promise<unknown> {
+  return logShiftObservation(await ensureDeps(), payload);
+}
 function createDeps(): HandlerDeps {
   const store = new Map<StorageKey, unknown>();
   // Clients serve what loadDemoPreset registered in storage, as the live JSM / Confluence / Teamwork Graph lookups would.
@@ -177,6 +183,8 @@ function handle(deps: HandlerDeps, name: ResolverName, payload: unknown): Promis
       return acknowledgeLatestSop(deps, payload);
     case 'acknowledgeDriftHold':
       return acknowledgeDriftHold(deps, withActor(payload, { reviewerId: MOCK_JIRA_ACTOR.accountId, reviewerRoles: ['SAFETY_OFFICER'] }));
+    case 'clearEquipmentHold':
+      return clearEquipmentHold(deps, withActor(payload, { reviewerId: MOCK_JIRA_ACTOR.accountId, reviewerRoles: ['SAFETY_OFFICER'] }));
     case 'saveCustomScenario':
       return saveCustomScenario(deps, payload);
     case 'loadCustomScenario':

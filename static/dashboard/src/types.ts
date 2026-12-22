@@ -82,6 +82,15 @@ export interface DriftHoldPayload {
   reason: string;
   actorMode?: ActorMode;
 }
+/** Payload of clearEquipmentHold. LIVE_JIRA: the backend ignores reviewerId and reviewerRoles and resolves the Jira user itself. */
+export interface EquipmentHoldPayload {
+  shiftId: string;
+  assetId: string;
+  reviewerId: string;
+  reviewerRoles: string[];
+  reason: string;
+  actorMode?: ActorMode;
+}
 /** Response of the syncSopToConfluence resolver: the published (created or updated) SOP page. */
 export interface SopSyncResult {
   pageId: string;
@@ -103,6 +112,7 @@ export interface ResolverMap {
   checkWorkflowGate: { req: { shiftId: string }; res: ValidationDecision };
   acknowledgeLatestSop: { req: { shiftId: string }; res: DashboardState };
   acknowledgeDriftHold: { req: DriftHoldPayload; res: ReadinessReport };
+  clearEquipmentHold: { req: EquipmentHoldPayload; res: ReadinessReport };
   saveCustomScenario: { req: CustomScenarioInput; res: DashboardState };
   loadCustomScenario: { req: undefined; res: DashboardState };
   getStagedDraft: { req: undefined; res: StagedDraft | null };

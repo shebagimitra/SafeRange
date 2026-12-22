@@ -22,6 +22,7 @@ import {
   acknowledgeLatestSop,
   approveWaiver,
   checkWorkflowGate,
+  clearEquipmentHold,
   dismissStagedDraft,
   getDashboardState,
   getStagedDraft,
@@ -29,6 +30,7 @@ import {
   loadCleanBaseline,
   loadCustomScenario,
   loadDemoPreset,
+  logShiftObservation,
   logStepCheck,
   requestWaiver,
   runReadinessCheck,
@@ -1159,5 +1161,104 @@ describe('Rovo staged custom draft (stageCustomDraft / getStagedDraft / dismissS
     expect(state.stagedDraft).toBeUndefined();
     expect(state).toMatchObject({ isCustomActive: true, preset: { activeShift: { shiftId: 'BOILER-3-01' } } });
     for (const [, value] of env.setSpy.mock.calls as [StorageKey, unknown][]) expect(value ?? null).not.toBeNull();
+  });
+});
+
+describe('logShiftObservation and clearEquipmentHold (real seeds, clean baseline)', () => {
+  const seeds = createSeedLoader({ chemical: chemicalSeed, nuclear: nuclearSeed, explosives: explosivesSeed });
+  const NOW_LIVE = '2026-12-23T10:00:00Z';
+  async function baselineEnv(): Promise<{ env: Env; shiftId: string; assetId: string; stepId: string }> {
+    const env = makeEnv({ seedStorage: false, nowIso: NOW_LIVE });
+    Object.assign(env.deps.seeds, seeds);
+    env.clients.getAssetStatus.mockImplementation((assetId: string) => Promise.resolve(structuredClone(env.store.get(assetFallbackKey(assetId)) ?? null)));
+    env.clients.getSopMetadata.mockImplementation((sopId: string) => Promise.resolve(structuredClone(env.store.get(sopFallbackKey(sopId)) ?? null)));
+    env.clients.getTwgLinks.mockImplementation((assetId: string) => Promise.resolve(structuredClone(env.store.get(twgFallbackKey(assetId)) ?? [])));
+    const { preset } = await loadCleanBaseline(env.deps);
+    const { shiftId, assetId } = preset.activeShift;
+    expect((await runReadinessCheck(env.deps, { shiftId, assetId })).status).toBe('PASS');
+    return { env, shiftId, assetId, stepId: preset.activeShift.steps[0]?.stepId ?? '' };
+  }
+  const note = 'Operator reported at the floor';
+  const statusOf = (report: { checks: { code: string; status: string }[] }, code: string) => report.checks.find((c) => c.code === code)?.status;
+
+  it('SENSOR_READING defaults to the dynamic spike and turns DRIFT to FAIL / HOLD; an explicit in-limit reading stays PASS', async () => {
+    const { env, shiftId, assetId, stepId } = await baselineEnv();
+    const key: StorageKey = `drift-review:${shiftId}`;
+    env.store.set(key, { shiftId, reviewerId: 'sup-1', reason: 'old review text here', reviewedAtIso: NOW_LIVE });
+    env.deleteSpy.mockClear();
+    const out = await logShiftObservation(env.deps, { observationType: 'SENSOR_READING', note });
+    expect(out).toMatchObject({ recorded: true, observationType: 'SENSOR_READING', assetId, shiftId, readinessStatus: 'HOLD' });
+    expect(out.summary).toContain('Run Readiness Check');
+    expect(env.deleteSpy).toHaveBeenCalledWith(key);
+    expect(env.store.has(key)).toBe(false);
+    const report = await runReadinessCheck(env.deps, { shiftId, assetId });
+    expect(report.status).toBe('HOLD');
+    expect(statusOf(report, 'DRIFT')).toBe('FAIL');
+    const stored = env.store.get(shiftKey(shiftId)) as { steps: { stepId: string; sensorValue: number | null }[] };
+    expect(stored.steps.find((s) => s.stepId === stepId)?.sensorValue).toBeGreaterThanOrEqual(96.5);
+    for (const [, value] of env.setSpy.mock.calls as [StorageKey, unknown][]) expect(value ?? null).not.toBeNull();
+
+    const fine = await logShiftObservation(env.deps, { observationType: 'SENSOR_READING', note, numericValue: 22.5, stepId });
+    expect(fine.readinessStatus).toBe('PASS');
+  });
+
+  it('LATE_CHECK defaults to 50 minutes (FAIL / HOLD); 20 minutes on a flat history stays below the critical threshold (C1 needs a rising trend to WARN)', async () => {
+    const { env, shiftId, assetId, stepId } = await baselineEnv();
+    const out = await logShiftObservation(env.deps, { observationType: 'LATE_CHECK', note });
+    expect(out.readinessStatus).toBe('HOLD');
+    const stored = env.store.get(shiftKey(shiftId)) as { steps: { stepId: string; scheduledAtIso: string; completedAtIso: string }[] };
+    const step = stored.steps.find((s) => s.stepId === stepId);
+    expect(Date.parse(step?.completedAtIso ?? '') - Date.parse(step?.scheduledAtIso ?? '')).toBe(50 * 60_000);
+    expect(statusOf(await runReadinessCheck(env.deps, { shiftId, assetId }), 'DRIFT')).toBe('FAIL');
+    const warn = await logShiftObservation(env.deps, { observationType: 'LATE_CHECK', note, numericValue: 20, stepId });
+    expect(warn.readinessStatus).toBe('PASS');
+  });
+
+  it('SOP_UPDATE auto-bumps the minor version (or uses newSopVersion) in sop:<id> and preset:active and gives SOP FAIL / HOLD', async () => {
+    const { env, shiftId, assetId } = await baselineEnv();
+    const preset = env.store.get(presetActiveKey()) as { sop: { sopId: string; latestApprovedVersion: string } };
+    const before = preset.sop.latestApprovedVersion;
+    const [major, minor] = before.replace(/^v/i, '').split('.').map(Number);
+    const bumped = `${before.startsWith('v') ? 'v' : ''}${major}.${(minor ?? 0) + 1}`;
+    const out = await logShiftObservation(env.deps, { observationType: 'SOP_UPDATE', note });
+    expect(out.readinessStatus).toBe('HOLD');
+    expect((env.store.get(sopFallbackKey(preset.sop.sopId)) as { latestApprovedVersion: string }).latestApprovedVersion).toBe(bumped);
+    expect((env.store.get(presetActiveKey()) as { sop: { latestApprovedVersion: string } }).sop.latestApprovedVersion).toBe(bumped);
+    expect(statusOf(await runReadinessCheck(env.deps, { shiftId, assetId }), 'SOP')).toBe('FAIL');
+    await logShiftObservation(env.deps, { observationType: 'SOP_UPDATE', note, newSopVersion: 'v9.4' });
+    expect((env.store.get(sopFallbackKey(preset.sop.sopId)) as { latestApprovedVersion: string }).latestApprovedVersion).toBe('v9.4');
+  });
+
+  it('EQUIPMENT_HOLD sets OUT_OF_SERVICE in asset:<id> and preset:active (ASSET FAIL / HOLD); only a Safety Officer restores OPERATIONAL / PASS', async () => {
+    const { env, shiftId, assetId } = await baselineEnv();
+    const out = await logShiftObservation(env.deps, { observationType: 'EQUIPMENT_HOLD', note });
+    expect(out).toMatchObject({ readinessStatus: 'HOLD', assetId, shiftId });
+    expect((env.store.get(assetFallbackKey(assetId)) as { operationalState: string }).operationalState).toBe('OUT_OF_SERVICE');
+    expect((env.store.get(presetActiveKey()) as { assets: { assetId: string; operationalState: string }[] }).assets.find((a) => a.assetId === assetId)?.operationalState).toBe('OUT_OF_SERVICE');
+    expect(statusOf(await runReadinessCheck(env.deps, { shiftId, assetId }), 'ASSET')).toBe('FAIL');
+
+    const base = { shiftId, assetId, reviewerId: 'op-1', reason: 'Seal replaced and pressure tested' };
+    await expectC8(clearEquipmentHold(env.deps, { ...base, reviewerRoles: [] }), 'unauthorized', 'ROLE_REQUIRED');
+    await expectC8(clearEquipmentHold(env.deps, { ...base, reviewerRoles: ['LINE_OPERATOR'] }), 'unauthorized', 'ROLE_REQUIRED');
+    await expectC8(clearEquipmentHold(env.deps, { ...base, reviewerRoles: ['SAFETY_OFFICER'], reason: 'too short' }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(clearEquipmentHold(env.deps, { ...base, reviewerRoles: ['SAFETY_OFFICER'], assetId: 'OTHER-1' }), 'load-shift', 'ASSET_MISMATCH');
+    expect((env.store.get(assetFallbackKey(assetId)) as { operationalState: string }).operationalState).toBe('OUT_OF_SERVICE');
+
+    const cleared = await clearEquipmentHold(env.deps, { ...base, reviewerId: 'so-1', reviewerRoles: ['SAFETY_OFFICER'] });
+    expect(cleared.status).toBe('PASS');
+    expect(statusOf(cleared, 'ASSET')).toBe('PASS');
+    expect((env.store.get(assetFallbackKey(assetId)) as { operationalState: string }).operationalState).toBe('OPERATIONAL');
+    expect((env.store.get(presetActiveKey()) as { assets: { operationalState: string }[] }).assets.every((a) => a.operationalState === 'OPERATIONAL')).toBe(true);
+  });
+
+  it('validates the payload (type, note length, numericValue, version format, unknown step)', async () => {
+    const { env } = await baselineEnv();
+    await expectC8(logShiftObservation(env.deps, { observationType: 'NOPE', note }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(logShiftObservation(env.deps, { observationType: 'LATE_CHECK', note: 'tiny' }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(logShiftObservation(env.deps, { observationType: 'LATE_CHECK', note: 'x'.repeat(241) }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(logShiftObservation(env.deps, { observationType: 'SENSOR_READING', note, numericValue: -1 }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(logShiftObservation(env.deps, { observationType: 'SENSOR_READING', note, numericValue: Infinity }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(logShiftObservation(env.deps, { observationType: 'SOP_UPDATE', note, newSopVersion: '2' }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(logShiftObservation(env.deps, { observationType: 'SENSOR_READING', note, stepId: 'NOPE' }), 'log-observation', 'STEP_NOT_FOUND');
   });
 });

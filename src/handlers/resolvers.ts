@@ -889,3 +889,124 @@ export async function dismissStagedDraft(deps: HandlerDeps): Promise<{ cleared: 
   await deleteKey(deps, customDraftKey(), 'dismiss-draft');
   return { cleared: true };
 }
+const OBSERVATION_TYPES = ['SENSOR_READING', 'SOP_UPDATE', 'EQUIPMENT_HOLD', 'LATE_CHECK'] as const;
+const blankToUndefined = (v: unknown): unknown => (v === null || (typeof v === 'string' && v.trim() === '') ? undefined : v);
+const LogObservationPayloadSchema = z.object({
+  observationType: z.enum(OBSERVATION_TYPES),
+  note: z.string().trim().min(5).max(240),
+  numericValue: z.preprocess((v) => (typeof v === 'string' && v.trim() !== '' ? Number(v) : blankToUndefined(v)), z.number().finite().positive().optional()),
+  newSopVersion: z.preprocess((v) => (typeof v === 'string' ? blankToUndefined(v.trim()) : blankToUndefined(v)), z.string().regex(/^v?\d+\.\d+$/).optional()),
+  stepId: z.preprocess((v) => (typeof v === 'string' ? blankToUndefined(v.trim()) : blankToUndefined(v)), z.string().optional()),
+});
+const DEFAULT_LATE_MINUTES = 50;
+const OBSERVATION_OPERATOR = 'field-observation';
+
+/** v1.0 -> v1.1 (keeps a leading "v"). Throws SOP_VERSION_UNPARSEABLE when the stored version is not major.minor. */
+function bumpMinorVersion(version: string): string {
+  const match = /^(v?)(\d+)\.(\d+)$/.exec(version.trim());
+  if (match === null) {
+    throw c8Error('log-observation', 'SOP_VERSION_UNPARSEABLE', `cannot auto-bump SOP version "${version}"; provide newSopVersion such as v1.1`);
+  }
+  return `${match[1] ?? ''}${match[2] ?? '0'}.${Number(match[3] ?? '0') + 1}`;
+}
+
+/**
+ * Rovo action log-shift-observation: records a real field observation on the active shift so the Swiss Cheese layers react, without the Judge Sandbox.
+ * Never resolves anything: it only writes the observation (sensor reading, late sign-off, SOP revision, equipment hold) and deletes `drift-review:<shiftId>`.
+ * A human reviews the resulting Readiness Check in the SafeRange Control Room and resolves holds there.
+ * IN: deps: HandlerDeps; payload: unknown ({ observationType, note: 5-240 chars, numericValue?, newSopVersion?, stepId? }).
+ * OUT: { recorded: true, observationType, assetId, shiftId, readinessStatus, summary }.
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); ('C8', 'load-preset', 'PRESET_NOT_FOUND'); ('C8', 'log-observation', 'STEP_NOT_FOUND' | 'SHIFT_INVALID' | 'SOP_VERSION_UNPARSEABLE'); everything runReadinessCheck can throw.
+ */
+export async function logShiftObservation(
+  deps: HandlerDeps,
+  payload?: unknown,
+): Promise<{ recorded: true; observationType: (typeof OBSERVATION_TYPES)[number]; assetId: string; shiftId: string; readinessStatus: ReadinessReport['status']; summary: string }> {
+  const input = parsePayload(LogObservationPayloadSchema, payload ?? {});
+  const stored = await loadActivePreset(deps);
+  const liveShift = await readOptional(deps, shiftKey(stored.activeShift.shiftId), ShiftRecordSchema, 'load-shift');
+  const shift = liveShift ?? stored.activeShift;
+  const { shiftId, assetId } = shift;
+  let nextPreset: IndustryPreset;
+  let detail: string;
+  if (input.observationType === 'SENSOR_READING' || input.observationType === 'LATE_CHECK') {
+    const target = input.stepId === undefined ? shift.steps[0] : shift.steps.find((step) => step.stepId === input.stepId);
+    if (target === undefined) {
+      throw c8Error('log-observation', 'STEP_NOT_FOUND', `step ${input.stepId ?? '(first)'} is not in shift ${shiftId}`);
+    }
+    let changed: ShiftRecord['steps'][number];
+    if (input.observationType === 'SENSOR_READING') {
+      const limit = latestSensorLimit(await loadHeartbeats(deps, assetId), assetId) ?? latestSensorLimit(stored.heartbeats, assetId) ?? DEFAULT_SPIKE_LIMIT;
+      const reading = input.numericValue ?? sensorSpikeValue(limit);
+      changed = { ...target, sensorValue: reading, completedAtIso: target.completedAtIso ?? target.scheduledAtIso, operatorId: target.operatorId ?? OBSERVATION_OPERATOR };
+      detail = `sensor reading ${reading} on step ${target.stepId}`;
+    } else {
+      const lateMinutes = input.numericValue ?? DEFAULT_LATE_MINUTES;
+      changed = { ...target, completedAtIso: isoFromMs(Date.parse(target.scheduledAtIso) + lateMinutes * 60_000), operatorId: target.operatorId ?? OBSERVATION_OPERATOR };
+      detail = `step ${target.stepId} signed ${lateMinutes} min after its due time`;
+    }
+    const parsed = ShiftRecordSchema.safeParse({ ...shift, steps: shift.steps.map((step) => (step.stepId === target.stepId ? changed : step)) });
+    if (!parsed.success) {
+      throw c8Error('log-observation', 'SHIFT_INVALID', z.prettifyError(parsed.error), parsed.error);
+    }
+    nextPreset = { ...stored, activeShift: parsed.data };
+    await writeKey(deps, shiftKey(shiftId), parsed.data, 'log-observation');
+  } else if (input.observationType === 'SOP_UPDATE') {
+    const sop = await loadSop(deps, shift.sopId);
+    const version = input.newSopVersion ?? bumpMinorVersion(sop.latestApprovedVersion);
+    await writeKey(deps, sopFallbackKey(sop.sopId), { ...sop, latestApprovedVersion: version }, 'log-observation');
+    nextPreset = { ...stored, activeShift: shift, sop: { ...stored.sop, latestApprovedVersion: version } };
+    detail = `SOP ${sop.sopId} revised to ${version}`;
+  } else {
+    const asset = await loadAsset(deps, assetId);
+    await writeKey(deps, assetFallbackKey(assetId), { ...asset, operationalState: 'OUT_OF_SERVICE' }, 'log-observation');
+    nextPreset = { ...stored, activeShift: shift, assets: stored.assets.map((a) => (a.assetId === assetId ? { ...a, operationalState: 'OUT_OF_SERVICE' } : a)) };
+    detail = `equipment ${assetId} placed on maintenance hold (OUT_OF_SERVICE)`;
+  }
+  await writeKey(deps, presetActiveKey(), nextPreset, 'log-observation');
+  await clearDriftReview(deps, shiftId, 'log-observation');
+  const report = await runReadinessCheck(deps, { shiftId, assetId });
+  logger.info('log-observation', 'field observation recorded', { observationType: input.observationType, shiftId, assetId, status: report.status });
+  return {
+    recorded: true,
+    observationType: input.observationType,
+    assetId,
+    shiftId,
+    readinessStatus: report.status,
+    summary: `Recorded ${detail} on shift ${shiftId}. Readiness Check status is now ${report.status}. Open the SafeRange Control Room and click "Run Readiness Check" to review the layers and resolve any hold. A human shift supervisor reviews and decides next steps.`,
+  };
+}
+
+const ClearEquipmentPayloadSchema = z.strictObject({
+  shiftId: NonEmptyString,
+  assetId: NonEmptyString,
+  reviewerId: z.string().trim().min(1),
+  reviewerRoles: z.array(z.string()),
+  reason: z.string().trim().min(10),
+});
+
+/**
+ * Safety Officer sign-off that equipment is ready again: restores the active asset to OPERATIONAL (asset registry and preset:active), then re-runs the Readiness Check.
+ * A live open Jira issue on the asset still shows as WARN from runtime data. Only a SAFETY_OFFICER may do this (same governance as acknowledgeDriftHold).
+ * IN: deps: HandlerDeps; payload: unknown ({ shiftId, assetId, reviewerId, reviewerRoles: string[], reason: >= 10 chars }, no extra keys).
+ * OUT: the refreshed ReadinessReport.
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID'); ('C8', 'unauthorized', 'ROLE_REQUIRED'); ('C8', 'load-shift', 'SHIFT_NOT_FOUND' | 'ASSET_MISMATCH'); everything runReadinessCheck can throw.
+ */
+export async function clearEquipmentHold(deps: HandlerDeps, payload?: unknown): Promise<ReadinessReport> {
+  const { shiftId, assetId, reviewerId, reviewerRoles } = parsePayload(ClearEquipmentPayloadSchema, payload);
+  if (!reviewerRoles.includes('SAFETY_OFFICER')) {
+    throw c8Error('unauthorized', 'ROLE_REQUIRED', 'verifying equipment ready requires the SAFETY_OFFICER role');
+  }
+  const shift = await loadShift(deps, shiftId);
+  if (shift.assetId !== assetId) {
+    throw c8Error('load-shift', 'ASSET_MISMATCH', `shift ${shiftId} runs on asset ${shift.assetId}, not ${assetId}`);
+  }
+  const asset = await loadAsset(deps, assetId);
+  await writeKey(deps, assetFallbackKey(assetId), { ...asset, operationalState: 'OPERATIONAL' }, 'clear-equipment');
+  const stored = await readOptional(deps, presetActiveKey(), IndustryPresetSchema, 'load-preset');
+  if (stored !== undefined) {
+    await writeKey(deps, presetActiveKey(), { ...stored, assets: stored.assets.map((a) => (a.assetId === assetId ? { ...a, operationalState: 'OPERATIONAL' } : a)) }, 'clear-equipment');
+  }
+  logger.info('clear-equipment', 'equipment verified ready by safety officer', { shiftId, assetId, reviewerId });
+  return runReadinessCheck(deps, { shiftId, assetId });
+}

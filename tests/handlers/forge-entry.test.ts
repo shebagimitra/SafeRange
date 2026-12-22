@@ -35,7 +35,7 @@ vi.mock('@forge/api', () => ({
   }),
 }));
 import { kvs } from '@forge/kvs';
-import { handler, heartbeatTrigger, rovoGetDriftHistory, rovoRunReadinessCheck, rovoStageCustomDraft, shiftWorkflowValidator } from '../../src/index';
+import { handler, heartbeatTrigger, rovoGetDriftHistory, rovoLogShiftObservation, rovoRunReadinessCheck, rovoStageCustomDraft, shiftWorkflowValidator } from '../../src/index';
 import { createHandlerDeps } from '../../src/forge/runtime';
 import { createSeedLoader } from '../../src/seed/normalize';
 import { shiftKey, sopFallbackKey } from '../../src/shared/atlassian-clients';
@@ -57,6 +57,7 @@ const RESOLVER_NAMES = [
   'acknowledgeLatestSop',
   'approveWaiver',
   'checkWorkflowGate',
+  'clearEquipmentHold',
   'getCurrentActor',
   'dismissStagedDraft',
   'getDashboardState',
@@ -91,7 +92,7 @@ beforeEach(() => {
 });
 
 describe('resolver registration', () => {
-  it('registers all eighteen dashboard resolver functions and no others', async () => {
+  it('registers all nineteen dashboard resolver functions and no others', async () => {
     await seedActivePreset();
     const settled = await Promise.allSettled(RESOLVER_NAMES.map((name) => definition(name)({ payload: {} })));
     for (const outcome of settled) {
@@ -433,5 +434,51 @@ describe('Rovo stage-custom-draft handler', () => {
     await expect(rovoStageCustomDraft({ ...flat, step2Title: undefined })).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
     await expect(rovoStageCustomDraft({ ...flat, assetId: 'NUC-BENCH-01' })).rejects.toMatchObject({ code: 'CUSTOM_ID_RESERVED' });
     expect(store.has('custom:draft')).toBe(false);
+  });
+});
+
+describe('Rovo log-shift-observation and clearEquipmentHold through the Forge entrypoint', () => {
+  const note = 'Operator reported at the floor';
+  const statusOfLayer = async (code: string): Promise<string | undefined> => {
+    const report = (await definition('runReadinessCheck')({ payload: { shiftId: SHIFT_ID, assetId: ASSET_ID } })) as { checks: { code: string; status: string }[] };
+    return report.checks.find((c) => c.code === code)?.status;
+  };
+
+  it('exports rovoLogShiftObservation and registers clearEquipmentHold', () => {
+    expect(typeof rovoLogShiftObservation).toBe('function');
+    expect(typeof definition('clearEquipmentHold')).toBe('function');
+  });
+
+  it('records each of the four observation types on the active shift and the Readiness Check shows HOLD', async () => {
+    for (const observationType of ['SENSOR_READING', 'LATE_CHECK', 'SOP_UPDATE', 'EQUIPMENT_HOLD']) {
+      store.clear();
+      await seedActivePreset();
+      await definition('loadCleanBaseline')({});
+      const out = (await rovoLogShiftObservation({ observationType, note })) as { recorded: boolean; readinessStatus: string; shiftId: string; assetId: string; summary: string };
+      expect(out).toMatchObject({ recorded: true, observationType, readinessStatus: 'HOLD', shiftId: SHIFT_ID, assetId: ASSET_ID });
+      expect(out.summary).toContain('Run Readiness Check');
+      const report = (await definition('runReadinessCheck')({ payload: { shiftId: SHIFT_ID, assetId: ASSET_ID } })) as { status: string };
+      expect(report.status).toBe('HOLD');
+    }
+  });
+
+  it('rovoLogShiftObservation rejects an invalid payload and a missing active preset, and never writes null', async () => {
+    await expect(rovoLogShiftObservation({ observationType: 'LATE_CHECK', note: 'no' })).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
+    await expect(rovoLogShiftObservation({ observationType: 'LATE_CHECK', note })).rejects.toMatchObject({ code: 'PRESET_NOT_FOUND' });
+    await seedActivePreset();
+    await rovoLogShiftObservation({ observationType: 'EQUIPMENT_HOLD', note });
+    for (const [, value] of vi.mocked(kvs.set).mock.calls) expect(value ?? null).not.toBeNull();
+  });
+
+  it('clearEquipmentHold resolver blocks a non-Safety-Officer and restores OPERATIONAL / PASS for a Safety Officer', async () => {
+    await seedActivePreset();
+    await definition('loadCleanBaseline')({});
+    await rovoLogShiftObservation({ observationType: 'EQUIPMENT_HOLD', note });
+    expect(await statusOfLayer('ASSET')).toBe('FAIL');
+    const base = { shiftId: SHIFT_ID, assetId: ASSET_ID, reviewerId: 'op-1', reason: 'Seal replaced and pressure tested' };
+    await expect(definition('clearEquipmentHold')({ payload: { ...base, reviewerRoles: ['LINE_OPERATOR'] } })).rejects.toMatchObject({ code: 'ROLE_REQUIRED' });
+    expect(await statusOfLayer('ASSET')).toBe('FAIL');
+    await expect(definition('clearEquipmentHold')({ payload: { ...base, reviewerRoles: ['SAFETY_OFFICER'], actorMode: 'DEMO_ACTOR' } })).resolves.toMatchObject({ status: 'PASS' });
+    expect((store.get(`asset:${ASSET_ID}`) as { operationalState: string }).operationalState).toBe('OPERATIONAL');
   });
 });
