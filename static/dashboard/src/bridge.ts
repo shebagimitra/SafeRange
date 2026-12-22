@@ -18,3 +18,36 @@ export async function invoke<N extends ResolverName>(
   const result = await bridge.invoke(name, payload as Record<string, unknown> | undefined);
   return result as ResolverMap[N]['res'];
 }
+
+/** Cloud URL to pass to router.open: relative path for *.atlassian.net /wiki/ or /browse/ links, else the full https URL. */
+export function routerTarget(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  const isCloud = parsed.hostname.endsWith('.atlassian.net');
+  if (isCloud && (parsed.pathname.startsWith('/wiki/') || parsed.pathname.startsWith('/browse/'))) {
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  }
+  return parsed.href;
+}
+
+/** Opens a link in a new tab. Forge Custom UI iframes are sandboxed, so this uses router.open; local mock mode or a missing router falls back to window.open. */
+export async function openLink(url: string): Promise<void> {
+  const target = MOCK_MODE ? null : routerTarget(url);
+  if (target !== null) {
+    try {
+      const bridge = await import('@forge/bridge');
+      if (typeof bridge.router?.open === 'function') {
+        await bridge.router.open(target);
+        return;
+      }
+    } catch {
+      // fall through to window.open
+    }
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}

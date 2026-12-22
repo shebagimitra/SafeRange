@@ -421,6 +421,24 @@ describe('Workflow Gate & Time-Limited Waivers', () => {
     expect(link).toHaveAttribute('rel', 'noopener noreferrer');
   });
 
+  it('opens the published report through the link opener on click, with no console noise', async () => {
+    const user = userEvent.setup();
+    const open = vi.spyOn(bridge, 'openLink').mockResolvedValue(undefined);
+    spyBridge({ triggerHeartbeatAudit: () => Promise.resolve({ message: 'Audit done.', publishedUrl: 'https://acme.atlassian.net/wiki/spaces/SR/pages/1' }) });
+    render(<App />);
+    await ready();
+    await user.click(screen.getByRole('button', { name: 'Run Heartbeat Audit' }));
+    await user.click(await screen.findByRole('link', { name: 'Open Published Confluence Report' }));
+    expect(open).toHaveBeenCalledExactlyOnceWith('https://acme.atlassian.net/wiki/spaces/SR/pages/1');
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+  it('maps Atlassian Cloud wiki/browse URLs to relative router paths and other https URLs to full URLs', () => {
+    expect(bridge.routerTarget('https://acme.atlassian.net/wiki/spaces/SR/pages/1?a=1#h')).toBe('/wiki/spaces/SR/pages/1?a=1#h');
+    expect(bridge.routerTarget('https://acme.atlassian.net/browse/X-1')).toBe('/browse/X-1');
+    expect(bridge.routerTarget('https://example.com/a')).toBe('https://example.com/a');
+    expect(bridge.routerTarget('http://example.com/a')).toBeNull();
+  });
   it('shows no report link when publishedUrl is not https', async () => {
     const user = userEvent.setup();
     spyBridge({ triggerHeartbeatAudit: () => Promise.resolve({ message: 'Audit done.', publishedUrl: 'urn:saferange:unpublished:x' }) });

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { invoke, MOCK_MODE } from './bridge';
+﻿import { useCallback, useEffect, useState } from 'react';
+import { invoke, MOCK_MODE, openLink } from './bridge';
 import { Checklist } from './components/Checklist';
 import { TelemetryPanel, hbKey } from './components/Charts';
 import { Equipment } from './components/Equipment';
@@ -215,7 +215,17 @@ export function App() {
               <strong>{toast.title}</strong>
               <div>{toast.text}</div>
               {toast.linkUrl && (
-                <a href={toast.linkUrl} target="_blank" rel="noopener noreferrer">Open Published Confluence Report</a>
+                <a
+                    href={toast.linkUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      void openLink(toast.linkUrl ?? '');
+                    }}
+                  >
+                    Open Published Confluence Report
+                  </a>
               )}
             </div>
             <button className="btn-link" aria-label="Dismiss notification" onClick={() => setToast(null)}>Dismiss</button>

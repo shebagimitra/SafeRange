@@ -24,12 +24,12 @@ vi.mock('@forge/api', () => ({
 }));
 
 import { handler } from '../../src/index';
-import { markdownToConfluenceStorage, publishDailyReportToConfluence } from '../../src/forge/confluenceClient';
+import { markdownToConfluenceStorage, publishDailyReportToConfluence, renderDailyReportStorage } from '../../src/forge/confluenceClient';
 import { fetchCurrentJiraActor } from '../../src/forge/jiraClient';
 
 const reply = (body: unknown, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 const REPORT = { assetId: 'CHEM-SKID-01', dateIso: '2026-12-21', markdown: '## Title\n\n- item' };
-const TITLE = 'SafeRange Daily Report â€” CHEM-SKID-01 (2026-12-21)';
+const TITLE = 'SafeRange Daily Report - CHEM-SKID-01 (2026-12-21)';
 const LINKS = { base: 'https://acme.atlassian.net/wiki', webui: '/spaces/SAFERANGE/pages/77/Report' };
 const SPACES = { results: [{ id: '10', key: 'OTHER', type: 'personal' }, { id: '11', key: 'ENG', type: 'global' }, { id: '12', key: 'SAFERANGE', type: 'global' }] };
 
@@ -96,6 +96,43 @@ describe('markdownToConfluenceStorage', () => {
   });
 });
 
+describe('renderDailyReportStorage', () => {
+  const SHIFT = "- `S<1>` (asset `A&B`): EXCEPTION, missing steps: st1, st2, late 12 min, active waivers 1";
+  const OK_SHIFT = '- `S2` (asset `A2`): OK, all steps complete, late 0 min, active waivers 0';
+  it('renders a warning banner, summary table, status lozenges and shift table for an exception report', () => {
+    const xhtml = renderDailyReportStorage({
+      assetId: 'A"1\'',
+      dateIso: '2026-12-21',
+      markdown: `# AUDIT EXCEPTION: 1 of 2 shift(s) have missing steps\n\n## Daily\n\nNotes <x> & more\n\n${SHIFT}\n${OK_SHIFT}\n- stray <line>\n`,
+    });
+    expect(xhtml).toContain('<ac:structured-macro ac:name="warning">');
+    expect(xhtml).not.toContain('ac:name="info"');
+    expect(xhtml).toContain('A human supervisor makes every final decision.');
+    expect(xhtml).toContain('<h2>Executive Summary</h2><table><tbody>');
+    expect(xhtml).toContain('<tr><th>Shifts Audited</th><td>2</td></tr>');
+    expect(xhtml).toContain('<tr><th>Exceptions Found</th><td>1</td></tr>');
+    expect(xhtml).toContain('<ac:parameter ac:name="colour">Red</ac:parameter>');
+    expect(xhtml).toContain('<ac:parameter ac:name="colour">Green</ac:parameter>');
+    for (const header of ['Shift ID', 'Asset', 'Status', 'Missing Steps', 'Late (min)', 'Active Waivers']) expect(xhtml).toContain(`<th>${header}</th>`);
+    expect(xhtml).toContain('<td>S&lt;1&gt;</td><td>A&amp;B</td>');
+    expect(xhtml).toContain('<td>st1, st2</td><td>12</td><td>1</td>');
+    expect(xhtml).toContain('<td>A&quot;1&apos;</td>');
+    expect(xhtml).toContain('<li>stray &lt;line&gt;</li>');
+    expect(xhtml).toContain('<p>Notes &lt;x&gt; &amp; more</p>');
+    expect(xhtml).not.toMatch(/<x>|<line>|S<1>/);
+  });
+  it('renders an info banner and a green status when clean', () => {
+    const xhtml = renderDailyReportStorage({ assetId: 'A2', dateIso: '2026-12-21', markdown: `## Daily\n\n${OK_SHIFT}\n` });
+    expect(xhtml).toContain('<ac:structured-macro ac:name="info">');
+    expect(xhtml).not.toContain('ac:name="warning"');
+    expect(xhtml).toContain('<ac:parameter ac:name="title">OK</ac:parameter><ac:parameter ac:name="colour">Green</ac:parameter>');
+  });
+  it('degrades to escaped paragraphs when no line matches the shift pattern', () => {
+    const xhtml = renderDailyReportStorage(REPORT);
+    expect(xhtml).not.toContain('Audited Shifts');
+    expect(xhtml).toContain('<li>item</li>');
+  });
+});
 describe('publishDailyReportToConfluence', () => {
   it('creates the page in the SAFERANGE space when no same-day page exists', async () => {
     mocks.requestConfluence
@@ -113,11 +150,14 @@ describe('publishDailyReportToConfluence', () => {
     const [createUrl, init] = mocks.requestConfluence.mock.calls[2] as [string, { method: string; body: string }];
     expect(createUrl).toBe('/wiki/api/v2/pages');
     expect(init.method).toBe('POST');
+    expect(init).toMatchObject({ headers: { 'Content-Type': 'application/json; charset=utf-8' } });
+    expect(TITLE).toBe('SafeRange Daily Report - CHEM-SKID-01 (2026-12-21)');
+    expect([...TITLE].every((char) => char.charCodeAt(0) < 128)).toBe(true);
     expect(JSON.parse(init.body)).toEqual({
       spaceId: '12',
       status: 'current',
       title: TITLE,
-      body: { representation: 'storage', value: '<h2>Title</h2>\n<ul><li>item</li></ul>' },
+      body: { representation: 'storage', value: renderDailyReportStorage(REPORT) },
     });
   });
 
@@ -130,6 +170,7 @@ describe('publishDailyReportToConfluence', () => {
     const [updateUrl, init] = mocks.requestConfluence.mock.calls[2] as [string, { method: string; body: string }];
     expect(updateUrl).toBe('/wiki/api/v2/pages/55');
     expect(init.method).toBe('PUT');
+    expect(init).toMatchObject({ headers: { 'Content-Type': 'application/json; charset=utf-8' } });
     expect(JSON.parse(init.body)).toMatchObject({ status: 'current', version: { number: 4 }, body: { representation: 'storage' } });
   });
 

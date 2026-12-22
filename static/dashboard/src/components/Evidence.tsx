@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react';
+﻿import { useEffect, useRef } from 'react';
+import { openLink } from '../bridge';
 import type { DashboardState, ReadinessReport } from '../types';
 import { formatVersion, isDemoUrl, parseHttpUrl, sameVersion, stripUrlMarker } from '../util';
 
@@ -41,7 +42,17 @@ export function TwgLinkList({ links, onInspect }: ListProps) {
                   {link.title}
                 </a>
               ) : (
-                <a href={url.href} target="_blank" rel="noreferrer noopener">{link.title}</a>
+                <a
+                  href={url.href}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    void openLink(url.href);
+                  }}
+                >
+                  {link.title}
+                </a>
               )}
               {demo && <span className="muted small"> (demo preview)</span>}
             </li>

@@ -121,6 +121,87 @@ export function markdownToConfluenceStorage(markdown: string): string {
   return out.join('\n');
 }
 
+const SHIFT_LINE = /^-\s+`([^`]+)`\s+\(asset\s+`([^`]+)`\):\s+(\w+),\s+(.+?),\s+late\s+(\d+)\s+min,\s+active waivers\s+(\d+)\s*$/;
+const GOVERNANCE_NOTICE = 'This report is versioned and auditable. A human supervisor makes every final decision.';
+interface ShiftRow {
+  readonly shiftId: string;
+  readonly assetId: string;
+  readonly status: string;
+  readonly missing: string;
+  readonly late: string;
+  readonly waivers: string;
+}
+function statusLozenge(title: string, colour: 'Red' | 'Green' | 'Grey'): string {
+  return (
+    `<ac:structured-macro ac:name="status"><ac:parameter ac:name="title">${escapeXml(title)}</ac:parameter>` +
+    `<ac:parameter ac:name="colour">${colour}</ac:parameter></ac:structured-macro>`
+  );
+}
+const rowLozenge = (status: string): string => statusLozenge(status, status === 'EXCEPTION' ? 'Red' : status === 'OK' ? 'Green' : 'Grey');
+/**
+ * Render the Daily Safety Report as Confluence Storage Format: status banner macro, Executive Summary table,
+ * Audited Shifts table with status lozenges, and escaped fallback content for any line that is not a shift line.
+ * All dynamic text is XML-escaped (& < > " ').
+ * IN: report: DailySafetyReport.
+ * OUT: well-formed Storage Format XHTML string.
+ * FAILS-WITH: never throws.
+ */
+export function renderDailyReportStorage(report: DailySafetyReport): string {
+  const rows: ShiftRow[] = [];
+  const rest: string[] = [];
+  let headline: string | null = null;
+  for (const line of report.markdown.split(/\r?\n/)) {
+    const bannerLine = /^#\s+(AUDIT EXCEPTION.*)$/.exec(line);
+    const shift = SHIFT_LINE.exec(line);
+    if (bannerLine !== null && headline === null) {
+      headline = (bannerLine[1] ?? '').trim();
+    } else if (shift !== null) {
+      rows.push({
+        shiftId: shift[1] ?? '',
+        assetId: shift[2] ?? '',
+        status: shift[3] ?? '',
+        missing: (shift[4] ?? '').replace(/^missing steps:\s*/, ''),
+        late: shift[5] ?? '',
+        waivers: shift[6] ?? '',
+      });
+    } else {
+      rest.push(line);
+    }
+  }
+  const exceptionCount = rows.filter((row) => row.status === 'EXCEPTION').length;
+  const isException = headline !== null || exceptionCount > 0;
+  const title = headline ?? `Audit OK: ${rows.length} shift(s) audited, no exceptions`;
+  const banner =
+    `<ac:structured-macro ac:name="${isException ? 'warning' : 'info'}"><ac:parameter ac:name="title">${escapeXml(title)}</ac:parameter>` +
+    `<ac:rich-text-body><p>${escapeXml(GOVERNANCE_NOTICE)}</p></ac:rich-text-body></ac:structured-macro>`;
+  const summaryRows: Array<[string, string]> = [
+    ['Asset ID', escapeXml(report.assetId)],
+    ['Audit Date', escapeXml(report.dateIso)],
+    ['Shifts Audited', String(rows.length)],
+    ['Exceptions Found', String(exceptionCount)],
+    ['Overall Audit Status', isException ? statusLozenge('AUDIT EXCEPTION', 'Red') : statusLozenge('OK', 'Green')],
+  ];
+  const summary =
+    '<h2>Executive Summary</h2><table><tbody>' +
+    summaryRows.map(([label, value]) => `<tr><th>${label}</th><td>${value}</td></tr>`).join('') +
+    '</tbody></table>';
+  const shifts =
+    rows.length === 0
+      ? ''
+      : '<h2>Audited Shifts</h2><table><tbody><tr>' +
+        ['Shift ID', 'Asset', 'Status', 'Missing Steps', 'Late (min)', 'Active Waivers'].map((h) => `<th>${escapeXml(h)}</th>`).join('') +
+        '</tr>' +
+        rows
+          .map(
+            (row) =>
+              `<tr><td>${escapeXml(row.shiftId)}</td><td>${escapeXml(row.assetId)}</td><td>${rowLozenge(row.status)}</td>` +
+              `<td>${escapeXml(row.missing)}</td><td>${escapeXml(row.late)}</td><td>${escapeXml(row.waivers)}</td></tr>`,
+          )
+          .join('') +
+        '</tbody></table>';
+  const notes = markdownToConfluenceStorage(rest.join('\n'));
+  return [banner, summary, shifts, notes === '' ? '' : `<h2>Report Notes</h2>\n${notes}`].filter((part) => part !== '').join('\n');
+}
 async function requestJson<T>(step: string, schema: z.ZodType<T>, call: () => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>): Promise<T> {
   let body: unknown;
   try {
@@ -155,13 +236,13 @@ export async function publishDailyReportToConfluence(report: DailySafetyReport):
   if (space === undefined) {
     throw publishFailed('no Confluence space is available to publish the Daily Report');
   }
-  const title = `SafeRange Daily Report â€” ${report.assetId} (${report.dateIso})`;
-  const xhtml = markdownToConfluenceStorage(report.markdown);
+  const title = `SafeRange Daily Report - ${report.assetId} (${report.dateIso})`;
+  const xhtml = renderDailyReportStorage(report);
   const found = await requestJson('find existing page', PagesSchema, () =>
     asApp().requestConfluence(route`/wiki/api/v2/spaces/${space.id}/pages?title=${title}&limit=5`, { headers: { Accept: 'application/json' } }),
   );
   const existing = found.results.find((page) => page.title === title);
-  const jsonHeaders = { Accept: 'application/json', 'Content-Type': 'application/json' };
+  const jsonHeaders = { Accept: 'application/json', 'Content-Type': 'application/json; charset=utf-8' };
   const published =
     existing === undefined
       ? await requestJson('create page', PublishedPageSchema, () =>
