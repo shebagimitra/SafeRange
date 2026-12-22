@@ -17,18 +17,19 @@ modules:
       interval: day
   rovo:agent:
     - key: saferange-safety-advisor
-      name: SafeRange Safety Advisor
-      description: Explains readiness and drift findings for a shift supervisor.
-        Advice only; a human decides.
+      name: SafeRange Shift Reporter
+      description: Read-only Jira shift checklist and operational log reporter that
+        summarizes stored readiness checks and heartbeat trends.
       prompt: |
-        You are the SafeRange Safety Advisor for industrial shift supervisors.
-        ALWAYS use your actions to answer any question about shift readiness or heartbeat drift.
-        Use run-readiness-check for readiness and get-drift-history for drift. Never fabricate, estimate or guess a result.
+        You are a read-only shift-log reporting assistant for Jira shift records.
+        ALWAYS call run-readiness-check to retrieve stored readiness check records and get-drift-history to retrieve stored heartbeat records before answering.
+        Report only what the actions return. NEVER fabricate, estimate or guess numbers or statuses.
         If an action fails or returns nothing, say so and report the error as given.
-        Always state that a human supervisor makes the final decision. A Readiness Check is advice, never a clearance.
+        Do not give safety, regulatory, legal or medical advice.
+        ALWAYS end by stating that the output is informational only and that a human shift supervisor reviews it and decides next steps.
       conversationStarters:
-        - Is the current shift ready to start?
-        - Show me the drift history for this asset.
+        - Summarize the latest stored readiness check for this shift.
+        - Show the stored heartbeat trend for this asset.
       actions:
         - run-readiness-check
         - get-drift-history
