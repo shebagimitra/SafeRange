@@ -20,6 +20,7 @@ export type ReadinessKey = `readiness:${string}`;
 export type AssetFallbackKey = `asset:${string}`;
 export type SopFallbackKey = `sop:${string}`;
 export type TwgFallbackKey = `twg:${string}`;
+export type DriftReviewKey = `drift-review:${string}`;
 export type StorageKey =
   | PresetActiveKey
   | ShiftKey
@@ -28,12 +29,15 @@ export type StorageKey =
   | ReadinessKey
   | AssetFallbackKey
   | SopFallbackKey
-  | TwgFallbackKey;
+  | TwgFallbackKey
+  | DriftReviewKey;
 
 /** Minimal Forge Storage surface. `get` resolves undefined for an absent key; values are validated by the caller. */
 export interface StorageAdapter {
   get(key: StorageKey): Promise<unknown>;
   set(key: StorageKey, value: unknown): Promise<void>;
+  /** Remove a key. Never emulate deletion by writing null/undefined: live KVS rejects it. */
+  delete(key: StorageKey): Promise<void>;
 }
 
 /** Result of publishing the Confluence Daily Safety Report. */

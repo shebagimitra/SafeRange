@@ -87,6 +87,7 @@ interface Env {
   deps: HandlerDeps;
   store: Map<StorageKey, unknown>;
   setSpy: ReturnType<typeof vi.fn>;
+  deleteSpy: ReturnType<typeof vi.fn>;
   clients: { [K in keyof AtlassianClients]: ReturnType<typeof vi.fn> };
 }
 
@@ -103,6 +104,10 @@ function makeEnv(options: { seedStorage?: boolean; clients?: Partial<AtlassianCl
     store.set(key, structuredClone(value));
     return Promise.resolve();
   });
+  const deleteSpy = vi.fn((key: StorageKey): Promise<void> => {
+    store.delete(key);
+    return Promise.resolve();
+  });
   const clients = {
     getAssetStatus: vi.fn((): Promise<typeof asset | null> => Promise.resolve(structuredClone(asset ?? null))),
     getSopMetadata: vi.fn(() => Promise.resolve(structuredClone(preset.sop))),
@@ -111,13 +116,13 @@ function makeEnv(options: { seedStorage?: boolean; clients?: Partial<AtlassianCl
     ...options.clients,
   } as Env['clients'];
   const deps: HandlerDeps = {
-    storage: { get: (key) => Promise.resolve(structuredClone(store.get(key))), set: setSpy },
+    storage: { get: (key) => Promise.resolve(structuredClone(store.get(key))), set: setSpy, delete: deleteSpy },
     clients: clients as unknown as AtlassianClients,
     clock: { nowIso: () => options.nowIso ?? NOW },
     ids: { nextId: (prefix) => `${prefix}-1` },
     seeds: { loadPreset: vi.fn((presetId: string) => Promise.resolve(presetId === 'chemical' ? structuredClone(presetFixture) : undefined)) },
   };
-  return { deps, store, setSpy, clients };
+  return { deps, store, setSpy, deleteSpy, clients };
 }
 
 /** Today's live heartbeat the handler synthesizes from the fixture shift (step-1 signed 10 min late at 72.5, step-2 overdue and unsigned); it replaces the stored same-date entry. */
@@ -781,21 +786,42 @@ describe('live sensor spike, re-verification and supervisor drift sign-off (real
     expect(env.store.get(heartbeatsKey(assetId))).toEqual(creeping);
 
     await injectSimulatedEvent(env.deps, spikeEvent(shiftId, assetId, stepId));
-    expect(env.store.get(`drift-review:${shiftId}` as StorageKey)).toBeNull();
+    expect(env.store.has(`drift-review:${shiftId}`)).toBe(false);
     const again = await runReadinessCheck(env.deps, { shiftId, assetId });
     expect(again.status).toBe('HOLD');
     expect(drift(again)?.status).toBe('FAIL');
   });
 
-  it('loadDemoPreset and loadCleanBaseline clear a stored drift review', async () => {
+  it('loadDemoPreset, loadCleanBaseline and injectSimulatedEvent clear the drift review via storage.delete and never write null', async () => {
     const env = liveEnv();
     const { preset: base } = await loadCleanBaseline(env.deps);
-    const key = `drift-review:${base.activeShift.shiftId}` as StorageKey;
-    env.store.set(key, { shiftId: base.activeShift.shiftId, reviewerId: 'sup-1', reason: review.reason, reviewedAtIso: NOW_LIVE });
+    const { shiftId, assetId } = base.activeShift;
+    const stepId = base.activeShift.steps[0]?.stepId ?? '';
+    const key: StorageKey = `drift-review:${shiftId}`;
+    const seedReview = (): void => {
+      env.store.set(key, { shiftId, reviewerId: 'sup-1', reason: review.reason, reviewedAtIso: NOW_LIVE });
+      env.deleteSpy.mockClear();
+    };
+    const expectCleared = (): void => {
+      expect(env.deleteSpy).toHaveBeenCalledWith(key);
+      expect(env.store.has(key)).toBe(false);
+    };
+
+    seedReview();
     await loadDemoPreset(env.deps, { presetId: 'chemical' });
-    expect(env.store.get(key)).toBeNull();
-    env.store.set(key, { shiftId: base.activeShift.shiftId, reviewerId: 'sup-1', reason: review.reason, reviewedAtIso: NOW_LIVE });
+    expectCleared();
+
+    seedReview();
     await loadCleanBaseline(env.deps);
-    expect(env.store.get(key)).toBeNull();
+    expectCleared();
+
+    seedReview();
+    await injectSimulatedEvent(env.deps, spikeEvent(shiftId, assetId, stepId));
+    expectCleared();
+
+    for (const [, value] of env.setSpy.mock.calls as [StorageKey, unknown][]) {
+      expect(value).not.toBeNull();
+      expect(value).not.toBeUndefined();
+    }
   });
 });

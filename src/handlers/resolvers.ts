@@ -172,15 +172,18 @@ export async function logStepCheck(deps: HandlerDeps, payload?: unknown): Promis
   return parsed.data;
 }
 
-/** Drift review is stored under a key outside the shared StorageKey union (src/shared is out of scope for this change). */
-const driftReviewKey = (shiftId: string): StorageKey => `drift-review:${shiftId}` as unknown as StorageKey;
+const driftReviewKey = (shiftId: string): StorageKey => `drift-review:${shiftId}`;
 type DriftReview = NonNullable<z.infer<typeof StoredDriftReviewSchema>>;
 async function loadDriftReview(deps: HandlerDeps, shiftId: string): Promise<DriftReview | undefined> {
   return (await readOptional(deps, driftReviewKey(shiftId), StoredDriftReviewSchema, 'load-drift-review')) ?? undefined;
 }
-/** Forge Storage has no delete in StorageAdapter; a cleared review is stored as null and read back as absent. */
+/** A cleared review is deleted from Forge Storage (live KVS rejects null values) and reads back as absent. */
 async function clearDriftReview(deps: HandlerDeps, shiftId: string, step: string): Promise<void> {
-  await writeKey(deps, driftReviewKey(shiftId), null, step);
+  try {
+    await deps.storage.delete(driftReviewKey(shiftId));
+  } catch (cause) {
+    throw c8Error(step, 'STORAGE_FAILED', `could not delete drift-review:${shiftId}: ${cause instanceof Error ? cause.message : String(cause)}`, cause);
+  }
 }
 
 /** Sensor upper limit of the asset: the latest heartbeat that carries one (same source loadCleanBaseline uses). */

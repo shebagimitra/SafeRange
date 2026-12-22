@@ -92,6 +92,10 @@ function createHarness(startIso: string): Harness {
         store.set(key, structuredClone(value));
         return Promise.resolve();
       },
+      delete: (key) => {
+        store.delete(key);
+        return Promise.resolve();
+      },
     },
     clients: {
       getAssetStatus: (assetId) => lookup<AssetStatus>(assetFallbackKey(assetId)),

@@ -33,7 +33,7 @@ export interface ValidatorResponse {
 /**
  * Forge Storage (KVS) backed StorageAdapter. An absent key stays undefined, which is what C8 readOptional treats as absent (null would fail as STORAGE_INVALID).
  * IN: none (uses the @forge/kvs singleton).
- * OUT: StorageAdapter whose get resolves the stored value or undefined, and whose set persists a value.
+ * OUT: StorageAdapter whose get resolves the stored value or undefined, whose set persists a value, and whose delete removes a key.
  * FAILS-WITH: never throws on creation; get/set reject with the @forge/kvs error, which C8 wraps as STORAGE_FAILED.
  */
 export function createKvsStorage(): StorageAdapter {
@@ -41,6 +41,9 @@ export function createKvsStorage(): StorageAdapter {
     get: (key) => kvs.get(key),
     set: async (key, value) => {
       await kvs.set(key, value);
+    },
+    delete: async (key) => {
+      await kvs.delete(key);
     },
   };
 }

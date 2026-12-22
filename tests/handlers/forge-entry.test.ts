@@ -10,6 +10,9 @@ vi.mock('@forge/kvs', () => ({
     set: vi.fn(async (key: string, value: unknown) => {
       store.set(key, value);
     }),
+    delete: vi.fn(async (key: string) => {
+      store.delete(key);
+    }),
   },
 }));
 
@@ -155,6 +158,10 @@ describe('storage adapter', () => {
     await storage.set('preset:active', { a: 1 });
     expect(await storage.get('preset:active')).toEqual({ a: 1 });
     expect(kvs.set).toHaveBeenCalledWith('preset:active', { a: 1 });
+    await storage.set('drift-review:S1', { a: 1 });
+    await storage.delete('drift-review:S1');
+    expect(kvs.delete).toHaveBeenCalledWith('drift-review:S1');
+    expect(await storage.get('drift-review:S1')).toBeUndefined();
   });
 
   it('uses null-returning lookups and publishes the report through Confluence', async () => {

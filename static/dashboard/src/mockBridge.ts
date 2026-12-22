@@ -71,6 +71,10 @@ function createDeps(): HandlerDeps {
         store.set(key, clone(value));
         return Promise.resolve();
       },
+      delete: (key) => {
+        store.delete(key);
+        return Promise.resolve();
+      },
     },
     clients: {
       getAssetStatus: (assetId) => registered<AssetStatus>(assetFallbackKey(assetId)),

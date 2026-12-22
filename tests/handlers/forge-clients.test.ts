@@ -13,6 +13,9 @@ vi.mock('@forge/kvs', () => ({
     set: vi.fn(async (key: string, value: unknown) => {
       mocks.store.set(key, value);
     }),
+    delete: vi.fn(async (key: string) => {
+      mocks.store.delete(key);
+    }),
   },
 }));
 vi.mock('@forge/api', () => ({
