@@ -8,6 +8,10 @@ interface Props {
   onClose: () => void;
   /** Saves and activates the plant. Resolves to an error text, or null on success (the modal then closes). */
   onSubmit: (input: CustomScenarioInput) => Promise<string | null>;
+  /** Pre-populates the Guided form (staged Rovo draft or the saved custom plant). */
+  initial?: CustomScenarioInput | null;
+  /** Looks for a draft Rovo staged. Resolves true when one was found (the review card is then shown and this modal closes). */
+  onCheckDraft?: () => Promise<boolean>;
 }
 
 interface StepDraft {
@@ -79,10 +83,10 @@ const fromDraft = (d: Draft): unknown => ({
 type Tab = 'guided' | 'json';
 
 /** Modal for defining the user's own plant: Guided Setup form or Import JSON (drafted with Rovo). The backend validates again and activates the plant. */
-export function CustomSetupModal({ busy, onClose, onSubmit }: Props) {
+export function CustomSetupModal({ busy, onClose, onSubmit, initial = null, onCheckDraft }: Props) {
   const [tab, setTab] = useState<Tab>('guided');
-  const [draft, setDraft] = useState<Draft>(EMPTY);
-  const [idEdited, setIdEdited] = useState(false);
+  const [draft, setDraft] = useState<Draft>(initial === null ? EMPTY : toDraft(initial));
+  const [idEdited, setIdEdited] = useState(initial !== null);
   const [json, setJson] = useState('');
   const [errors, setErrors] = useState<string[]>([]);
   const [serverError, setServerError] = useState<string | null>(null);
@@ -139,6 +143,11 @@ export function CustomSetupModal({ busy, onClose, onSubmit }: Props) {
     }
   };
   const onCopy = async () => setRovoNote((await copyPrompt()) ? 'Setup prompt copied. Paste it into a Rovo chat.' : 'Copy was blocked here. Select the prompt text below and press Ctrl+C.');
+  const checkDraft = async () => {
+    if (!onCheckDraft) return;
+    if (await onCheckDraft()) onClose();
+    else setRovoNote('No Rovo draft found yet. Finish the chat with Rovo, then check again.');
+  };
   const onOpenRovo = async () => {
     const copied = await copyPrompt();
     if (await openRovoAgent()) {
@@ -239,6 +248,7 @@ export function CustomSetupModal({ busy, onClose, onSubmit }: Props) {
             <div className="custom-row">
               <button type="button" className="btn-secondary" onClick={() => void onCopy()}>Copy Rovo Setup Prompt</button>
               <button type="button" className="btn-secondary" onClick={() => void onOpenRovo()}>Open Rovo</button>
+              {onCheckDraft && <button type="button" className="btn-secondary" onClick={() => void checkDraft()}>Check for Rovo Draft</button>}
             </div>
             {rovoNote && <p className="rovo-fallback" role="status">{rovoNote}</p>}
             <label className="custom-wide">

@@ -12,7 +12,9 @@ import {
   acknowledgeLatestSop,
   approveWaiver,
   checkWorkflowGate,
+  dismissStagedDraft,
   getDashboardState,
+  getStagedDraft,
   injectSimulatedEvent,
   loadCleanBaseline,
   loadCustomScenario,
@@ -21,6 +23,7 @@ import {
   requestWaiver,
   runReadinessCheck,
   saveCustomScenario,
+  stageCustomDraft,
   triggerHeartbeatAudit,
 } from '../../../src/handlers/resolvers';
 import type { AssetStatus } from '../../../src/contracts/asset';
@@ -55,6 +58,11 @@ export const MOCK_JIRA_ACTOR: CurrentActor = {
 export function resetMock(): void {
   pending = null;
   lastPublishedUrl = undefined;
+}
+
+/** Test and demo helper standing in for the Rovo action stage-custom-draft: stages a draft in the mock storage (never activates it). */
+export async function mockStageDraft(payload: unknown): Promise<unknown> {
+  return stageCustomDraft(await ensureDeps(), payload);
 }
 
 function createDeps(): HandlerDeps {
@@ -173,6 +181,10 @@ function handle(deps: HandlerDeps, name: ResolverName, payload: unknown): Promis
       return saveCustomScenario(deps, payload);
     case 'loadCustomScenario':
       return loadCustomScenario(deps);
+    case 'getStagedDraft':
+      return getStagedDraft(deps);
+    case 'dismissStagedDraft':
+      return dismissStagedDraft(deps);
     case 'syncSopToConfluence':
       return syncSop(deps);
   }

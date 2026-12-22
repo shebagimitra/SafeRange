@@ -22,6 +22,7 @@ import type { ValidationDecision } from '../contracts/validation';
 import type { WaiverRecord } from '../contracts/waiver';
 import {
   assetFallbackKey,
+  customDraftKey,
   customMetaKey,
   customPresetKey,
   heartbeatsKey,
@@ -69,6 +70,17 @@ export interface DashboardState {
   /** Plain-English checklist step titles of the active custom plant. */
   readonly customStepTitles?: Record<string, string>;
   readonly customFacilityName?: string;
+  /** The saved custom plant input, for editing it again. */
+  readonly customInput?: CustomScenarioInput;
+  /** A Rovo-staged draft waiting for human approval; absent when none is staged. */
+  readonly stagedDraft?: StagedDraft;
+}
+
+/** A custom plant draft staged by Rovo. It never changes the active scenario by itself. */
+export interface StagedDraft {
+  readonly draft: CustomScenarioInput;
+  readonly stagedAtIso: string;
+  readonly source: 'ROVO';
 }
 
 /** Human-readable result of a dashboard-triggered heartbeat audit. */
@@ -575,14 +587,17 @@ async function dashboardStateFor(deps: HandlerDeps, preset: IndustryPreset): Pro
   const liveShift = await readOptional(deps, shiftKey(preset.activeShift.shiftId), ShiftRecordSchema, 'load-shift');
   const lastReadiness = await readOptional(deps, readinessKey(preset.activeShift.shiftId), ReadinessReportSchema, 'load-readiness');
   const custom = await readOptional(deps, customMetaKey(), CustomMetaSchema, 'load-custom');
+  const staged = await readOptional(deps, customDraftKey(), StoredDraftSchema, 'load-draft');
   return {
     preset: liveShift === undefined ? preset : { ...preset, activeShift: liveShift },
     lastReadiness: lastReadiness === undefined ? null : lastReadiness,
     waivers: await loadWaivers(deps, preset.activeShift.shiftId),
+    ...(staged === undefined ? {} : { stagedDraft: staged }),
     ...(custom === undefined
       ? {}
       : {
           hasCustomScenario: true,
+          customInput: custom.customInput,
           isCustomActive: custom.isCustomActive,
           ...(custom.isCustomActive ? { customStepTitles: custom.stepTitles, customFacilityName: custom.facilityName } : {}),
         }),
@@ -638,6 +653,7 @@ const CustomMetaSchema = z.strictObject({
   customInput: CustomScenarioInputSchema,
 });
 type CustomMeta = z.infer<typeof CustomMetaSchema>;
+const StoredDraftSchema = z.strictObject({ draft: CustomScenarioInputSchema, stagedAtIso: NonEmptyString, source: z.literal('ROVO') });
 
 /** Complete contract-valid preset for a user plant, anchored to nowIso. The presetId is a demo id only because IndustryPresetSchema requires one. */
 function buildCustomPreset(input: CustomScenarioInput, nowIso: string): IndustryPreset {
@@ -714,6 +730,21 @@ async function demoAssetIds(deps: HandlerDeps): Promise<Set<string>> {
   return ids;
 }
 
+async function assertNotReserved(deps: HandlerDeps, assetId: string, step: string): Promise<void> {
+  if ((await demoAssetIds(deps)).has(assetId)) {
+    throw c8Error(step, 'CUSTOM_ID_RESERVED', `asset id ${assetId} belongs to a demo preset; choose a different asset id`);
+  }
+}
+
+/** Deletes a key (never writes null; live KVS rejects it). */
+async function deleteKey(deps: HandlerDeps, key: StorageKey, step: string): Promise<void> {
+  try {
+    await deps.storage.delete(key);
+  } catch (cause) {
+    throw c8Error(step, 'STORAGE_FAILED', `could not delete ${key}: ${cause instanceof Error ? cause.message : String(cause)}`, cause);
+  }
+}
+
 async function activateCustomInput(deps: HandlerDeps, input: CustomScenarioInput, step: string): Promise<DashboardState> {
   const preset = buildCustomPreset(input, deps.clock.nowIso());
   const meta: CustomMeta = {
@@ -741,9 +772,9 @@ async function activateCustomInput(deps: HandlerDeps, input: CustomScenarioInput
  */
 export async function saveCustomScenario(deps: HandlerDeps, payload?: unknown): Promise<DashboardState> {
   const input = parsePayload(CustomScenarioInputSchema, payload);
-  if ((await demoAssetIds(deps)).has(input.assetId)) {
-    throw c8Error('save-custom', 'CUSTOM_ID_RESERVED', `asset id ${input.assetId} belongs to a demo preset; choose a different asset id`);
-  }
+  await assertNotReserved(deps, input.assetId, 'save-custom');
+  // Approving or saving a custom plant consumes any staged Rovo draft (before the state is read back).
+  await deleteKey(deps, customDraftKey(), 'save-custom');
   return activateCustomInput(deps, input, 'save-custom');
 }
 
@@ -760,4 +791,86 @@ export async function loadCustomScenario(deps: HandlerDeps): Promise<DashboardSt
     throw c8Error('load-custom', 'CUSTOM_NOT_FOUND', 'no custom plant has been saved yet; use + Add Your Data first');
   }
   return activateCustomInput(deps, meta.customInput, 'load-custom');
+}
+
+const optionalText = z.preprocess((v) => (v === null || (typeof v === 'string' && v.trim() === '') ? undefined : v), z.string().trim().optional());
+const optionalNumber = z.preprocess((v) => (typeof v === 'string' && v.trim() !== '' ? Number(v) : v === null || v === '' ? undefined : v), z.number().optional());
+const StageDraftPayloadSchema = z.object({
+  facilityName: optionalText,
+  batchName: optionalText,
+  assetId: optionalText,
+  assetName: optionalText,
+  sensorName: optionalText,
+  sensorUpperLimit: optionalNumber,
+  sopId: optionalText,
+  sopTitle: optionalText,
+  sopVersionUsed: optionalText,
+  sopLatestVersion: optionalText,
+  baselineMode: optionalText,
+  step1Title: optionalText,
+  step2Title: optionalText,
+  step3Title: optionalText,
+  step4Title: optionalText,
+});
+const STAGE_STEP_OFFSETS = [60, 120, 180, 240] as const;
+/** Upper-cases an id and turns every run of characters outside [A-Z0-9_-] into one hyphen. */
+const sanitizeId = (raw: string | undefined): string | undefined => raw?.toUpperCase().replace(/[^A-Z0-9_-]+/g, '-').replace(/^[-_]+|-+$/g, '');
+
+/**
+ * Rovo action stage-custom-draft: validates a custom plant described with flat primitives and stores it as `custom:draft` for human approval.
+ * Never touches `preset:active`, `preset:custom` or any shift data; the plant only goes live when a person clicks "Approve & Load" on the dashboard.
+ * IN: deps: HandlerDeps; payload: unknown (flat strings/number: facilityName, assetName, assetId, sensorName, sensorUpperLimit, sopId, sopTitle, step1Title..step4Title; optional batchName, sopVersionUsed, sopLatestVersion, baselineMode). Ids are upper-cased and sanitized; steps S1..S4 are due +60/+120/+180/+240 min.
+ * OUT: { staged: true, summary, draft } where summary tells the user to review and approve the draft in the SafeRange Control Room.
+ * FAILS-WITH: SafeRangeError('C8', 'validate-payload', 'PAYLOAD_INVALID') naming each bad field (including fewer than 2 step titles); ('C8', 'stage-custom-draft', 'CUSTOM_ID_RESERVED'); storage errors from src/handlers/internal.ts.
+ */
+export async function stageCustomDraft(deps: HandlerDeps, payload?: unknown): Promise<{ staged: true; summary: string; draft: CustomScenarioInput }> {
+  const flat = parsePayload(StageDraftPayloadSchema, payload ?? {});
+  const titles = [flat.step1Title, flat.step2Title, flat.step3Title, flat.step4Title].filter((title): title is string => title !== undefined && title !== '');
+  if (titles.length < 2) {
+    throw c8Error('validate-payload', 'PAYLOAD_INVALID', `steps: at least 2 step titles are required (got ${titles.length}); provide step1Title and step2Title`);
+  }
+  const draft = parsePayload(CustomScenarioInputSchema, {
+    facilityName: flat.facilityName,
+    batchName: flat.batchName ?? (flat.facilityName === undefined ? undefined : `${flat.facilityName} Shift 01`),
+    assetId: sanitizeId(flat.assetId),
+    assetName: flat.assetName,
+    sensorName: flat.sensorName,
+    sensorUpperLimit: flat.sensorUpperLimit,
+    sopId: sanitizeId(flat.sopId),
+    sopTitle: flat.sopTitle,
+    sopVersionUsed: flat.sopVersionUsed ?? 'v1.0',
+    sopLatestVersion: flat.sopLatestVersion ?? 'v1.0',
+    baselineMode: flat.baselineMode ?? 'CLEAN',
+    steps: titles.map((title, i) => ({ stepId: `S${i + 1}`, title, dueOffsetMinutes: STAGE_STEP_OFFSETS[i] })),
+  });
+  await assertNotReserved(deps, draft.assetId, 'stage-custom-draft');
+  const stored: StagedDraft = { draft, stagedAtIso: deps.clock.nowIso(), source: 'ROVO' };
+  await writeKey(deps, customDraftKey(), stored, 'stage-custom-draft');
+  logger.info('stage-custom-draft', 'custom draft staged for human review', { assetId: draft.assetId, stepCount: draft.steps.length });
+  return {
+    staged: true,
+    summary: `Staged a draft for "${draft.facilityName}" (asset ${draft.assetId}, SOP ${draft.sopId}, ${draft.steps.length} checklist steps). It is not active yet: open the SafeRange Control Room, review the "Rovo Draft Ready for Review" card and click "Approve & Load Into Control Room". A human supervisor decides.`,
+    draft,
+  };
+}
+
+/**
+ * The staged Rovo draft, if any.
+ * IN: deps: HandlerDeps.
+ * OUT: the stored { draft, stagedAtIso, source } or null.
+ * FAILS-WITH: SafeRangeError('C8', 'load-draft', 'STORAGE_FAILED' | 'STORAGE_INVALID').
+ */
+export async function getStagedDraft(deps: HandlerDeps): Promise<StagedDraft | null> {
+  return (await readOptional(deps, customDraftKey(), StoredDraftSchema, 'load-draft')) ?? null;
+}
+
+/**
+ * Discard the staged Rovo draft (deletes `custom:draft`; never writes null). Active data is untouched.
+ * IN: deps: HandlerDeps.
+ * OUT: { cleared: true }.
+ * FAILS-WITH: SafeRangeError('C8', 'dismiss-draft', 'STORAGE_FAILED').
+ */
+export async function dismissStagedDraft(deps: HandlerDeps): Promise<{ cleared: true }> {
+  await deleteKey(deps, customDraftKey(), 'dismiss-draft');
+  return { cleared: true };
 }

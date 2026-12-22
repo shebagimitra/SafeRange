@@ -22,7 +22,9 @@ import {
   acknowledgeLatestSop,
   approveWaiver,
   checkWorkflowGate,
+  dismissStagedDraft,
   getDashboardState,
+  getStagedDraft,
   injectSimulatedEvent,
   loadCleanBaseline,
   loadCustomScenario,
@@ -31,6 +33,7 @@ import {
   requestWaiver,
   runReadinessCheck,
   saveCustomScenario,
+  stageCustomDraft,
   triggerHeartbeatAudit,
 } from '../../src/handlers/resolvers';
 import { scheduledHeartbeatAudit } from '../../src/handlers/trigger';
@@ -1032,5 +1035,115 @@ describe('Custom plant onboarding (saveCustomScenario / loadCustomScenario)', ()
     expect(report.status).toBe('PASS');
     const demo = await loadCleanBaseline(env.deps, { presetId: 'chemical' });
     expect(demo.isCustomActive).toBe(false);
+  });
+});
+
+describe('Rovo staged custom draft (stageCustomDraft / getStagedDraft / dismissStagedDraft)', () => {
+  const seeds = createSeedLoader({ chemical: chemicalSeed, nuclear: nuclearSeed, explosives: explosivesSeed });
+  const NOW_STAGE = '2026-12-23T10:00:00Z';
+  const FLAT = {
+    facilityName: 'Riverside Boiler House',
+    assetName: 'Boiler 3',
+    assetId: 'boiler 3',
+    sensorName: 'Steam pressure (bar)',
+    sensorUpperLimit: 12,
+    sopId: 'sop boiler/01',
+    sopTitle: 'Boiler Round Checks',
+    step1Title: 'Check water level glass',
+    step2Title: 'Record steam pressure',
+  };
+  async function stageEnv(): Promise<Env> {
+    const env = makeEnv({ seedStorage: false, nowIso: NOW_STAGE });
+    Object.assign(env.deps.seeds, seeds);
+    env.clients.getAssetStatus.mockImplementation((assetId: string) => Promise.resolve(structuredClone(env.store.get(assetFallbackKey(assetId)) ?? null)));
+    env.clients.getSopMetadata.mockImplementation((sopId: string) => Promise.resolve(structuredClone(env.store.get(sopFallbackKey(sopId)) ?? null)));
+    env.clients.getTwgLinks.mockImplementation((assetId: string) => Promise.resolve(structuredClone(env.store.get(twgFallbackKey(assetId)) ?? [])));
+    await loadDemoPreset(env.deps, { presetId: 'chemical' });
+    return env;
+  }
+
+  it('stages a sanitized, defaulted draft only in custom:draft and leaves preset:active and preset:custom alone', async () => {
+    const env = await stageEnv();
+    const activeBefore = structuredClone(env.store.get(presetActiveKey()));
+    env.setSpy.mockClear();
+    const out = await stageCustomDraft(env.deps, FLAT);
+    expect(out.staged).toBe(true);
+    expect(out.summary).toContain('Approve & Load Into Control Room');
+    expect(out.draft).toMatchObject({
+      facilityName: 'Riverside Boiler House',
+      batchName: 'Riverside Boiler House Shift 01',
+      assetId: 'BOILER-3',
+      sopId: 'SOP-BOILER-01',
+      sopVersionUsed: 'v1.0',
+      sopLatestVersion: 'v1.0',
+      baselineMode: 'CLEAN',
+      steps: [
+        { stepId: 'S1', title: 'Check water level glass', dueOffsetMinutes: 60 },
+        { stepId: 'S2', title: 'Record steam pressure', dueOffsetMinutes: 120 },
+      ],
+    });
+    expect(env.store.get('custom:draft')).toEqual({ draft: out.draft, stagedAtIso: NOW_STAGE, source: 'ROVO' });
+    expect(env.setSpy.mock.calls.map(([key]) => key)).toEqual(['custom:draft']);
+    expect(env.store.get(presetActiveKey())).toEqual(activeBefore);
+    expect(env.store.has('preset:custom')).toBe(false);
+    expect(env.store.has('custom:meta')).toBe(false);
+  });
+
+  it('numbers all provided steps, accepts a numeric-string limit, and honours optional fields', async () => {
+    const env = await stageEnv();
+    const out = await stageCustomDraft(env.deps, { ...FLAT, sensorUpperLimit: '12.5', step3Title: 'Inspect burner flame', step4Title: '  ', batchName: 'Night round', baselineMode: 'DRIFT_WARNING', sopVersionUsed: 'v1.0', sopLatestVersion: 'v1.1' });
+    expect(out.draft.sensorUpperLimit).toBe(12.5);
+    expect(out.draft.steps.map((s) => [s.stepId, s.dueOffsetMinutes])).toEqual([['S1', 60], ['S2', 120], ['S3', 180]]);
+    expect(out.draft).toMatchObject({ batchName: 'Night round', baselineMode: 'DRIFT_WARNING', sopLatestVersion: 'v1.1' });
+  });
+
+  it('fails loudly and stores nothing for fewer than 2 steps, bad fields and reserved demo asset ids', async () => {
+    const env = await stageEnv();
+    env.setSpy.mockClear();
+    await expectC8(stageCustomDraft(env.deps, { ...FLAT, step2Title: '' }), 'validate-payload', 'PAYLOAD_INVALID');
+    await expect(stageCustomDraft(env.deps, { ...FLAT, step2Title: undefined })).rejects.toThrow(/at least 2 step titles/);
+    await expect(stageCustomDraft(env.deps, { ...FLAT, facilityName: undefined })).rejects.toThrow(/facilityName/);
+    await expect(stageCustomDraft(env.deps, { ...FLAT, sensorUpperLimit: 0 })).rejects.toThrow(/sensorUpperLimit/);
+    await expect(stageCustomDraft(env.deps, { ...FLAT, sensorUpperLimit: 'abc' })).rejects.toThrow(/sensorUpperLimit/);
+    await expect(stageCustomDraft(env.deps, { ...FLAT, assetId: '!!' })).rejects.toThrow(/assetId/);
+    await expectC8(stageCustomDraft(env.deps, undefined), 'validate-payload', 'PAYLOAD_INVALID');
+    await expectC8(stageCustomDraft(env.deps, { ...FLAT, assetId: 'chem-skid-01' }), 'stage-custom-draft', 'CUSTOM_ID_RESERVED');
+    expect(env.setSpy).not.toHaveBeenCalled();
+    expect(env.store.has('custom:draft')).toBe(false);
+  });
+
+  it('getStagedDraft returns the draft or null, and the dashboard state carries it', async () => {
+    const env = await stageEnv();
+    await expect(getStagedDraft(env.deps)).resolves.toBeNull();
+    expect((await getDashboardState(env.deps)).stagedDraft).toBeUndefined();
+    const { draft } = await stageCustomDraft(env.deps, FLAT);
+    await expect(getStagedDraft(env.deps)).resolves.toEqual({ draft, stagedAtIso: NOW_STAGE, source: 'ROVO' });
+    expect((await getDashboardState(env.deps)).stagedDraft).toMatchObject({ draft, source: 'ROVO' });
+  });
+
+  it('dismissStagedDraft deletes custom:draft (never writes null) and leaves active data alone', async () => {
+    const env = await stageEnv();
+    await stageCustomDraft(env.deps, FLAT);
+    const activeBefore = structuredClone(env.store.get(presetActiveKey()));
+    env.setSpy.mockClear();
+    env.deleteSpy.mockClear();
+    await expect(dismissStagedDraft(env.deps)).resolves.toEqual({ cleared: true });
+    expect(env.deleteSpy).toHaveBeenCalledWith('custom:draft');
+    expect(env.setSpy).not.toHaveBeenCalled();
+    expect(env.store.has('custom:draft')).toBe(false);
+    expect(env.store.get(presetActiveKey())).toEqual(activeBefore);
+    await expect(dismissStagedDraft(env.deps)).resolves.toEqual({ cleared: true });
+  });
+
+  it('saveCustomScenario consumes the staged draft via storage.delete and returns state without it', async () => {
+    const env = await stageEnv();
+    const { draft } = await stageCustomDraft(env.deps, FLAT);
+    env.deleteSpy.mockClear();
+    const state = await saveCustomScenario(env.deps, draft);
+    expect(env.deleteSpy).toHaveBeenCalledWith('custom:draft');
+    expect(env.store.has('custom:draft')).toBe(false);
+    expect(state.stagedDraft).toBeUndefined();
+    expect(state).toMatchObject({ isCustomActive: true, preset: { activeShift: { shiftId: 'BOILER-3-01' } } });
+    for (const [, value] of env.setSpy.mock.calls as [StorageKey, unknown][]) expect(value ?? null).not.toBeNull();
   });
 });

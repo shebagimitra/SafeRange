@@ -8,6 +8,7 @@ import { EvidenceInspector, TwgLinkList } from './components/Evidence';
 import { Header } from './components/Header';
 import { Launchpad } from './components/Launchpad';
 import { RovoPanel } from './components/RovoPanel';
+import { StagedDraftBanner } from './components/StagedDraftBanner';
 import { Sandbox, describeEvent, sandboxCards, type ActivityEntry, type SandboxCard } from './components/Sandbox';
 import { SwissCheese } from './components/SwissCheese';
 import { CustomSetupModal } from './components/CustomSetupModal';
@@ -40,6 +41,7 @@ export function App() {
   const [gateNonce, setGateNonce] = useState(0);
   const role = useActiveRole();
   const [showCustom, setShowCustom] = useState(false);
+  const [modalInitial, setModalInitial] = useState<CustomScenarioInput | null>(null);
 
   const run = useCallback(async (action: () => Promise<void>) => {
     setBusy(true);
@@ -161,7 +163,7 @@ export function App() {
 
   /** Custom tab: re-activates the saved plant (re-anchored to now), or opens the setup modal when none is saved. */
   const openCustom = () => {
-    if (state?.hasCustomScenario !== true) return setShowCustom(true);
+    if (state?.hasCustomScenario !== true) return openModal(null);
     void run(async () => {
       const next = await invoke('loadCustomScenario');
       await showCustomState(next, 'Custom plant loaded');
@@ -193,6 +195,43 @@ export function App() {
       setBusy(false);
     }
   };
+  const openModal = (initial: CustomScenarioInput | null) => {
+    setModalInitial(initial);
+    setShowCustom(true);
+  };
+  /** Looks for a draft Rovo staged and shows the review card right away. Resolves to true when one exists. */
+  const refreshDraft = async (): Promise<boolean> => {
+    try {
+      const found = await invoke('getStagedDraft');
+      setState((cur) => {
+        if (!cur) return cur;
+        const { stagedDraft: _previous, ...rest } = cur;
+        return found === null ? rest : { ...rest, stagedDraft: found };
+      });
+      return found !== null;
+    } catch (err) {
+      setError(errorMessage(err));
+      return false;
+    }
+  };
+  const checkDraftNote = async (): Promise<string> => ((await refreshDraft()) ? 'Rovo draft found: review it in the card at the top of the page.' : 'No Rovo draft found yet. Finish the chat with Rovo, then check again.');
+  const approveDraft = () =>
+    run(async () => {
+      if (!state?.stagedDraft) return;
+      const error = await saveCustom(state.stagedDraft.draft);
+      if (error !== null) setError(error);
+    });
+  const dismissDraft = () =>
+    run(async () => {
+      await invoke('dismissStagedDraft');
+      setState((cur) => {
+        if (!cur) return cur;
+        const { stagedDraft: _previous, ...rest } = cur;
+        return rest;
+      });
+      addLog('Rovo draft dismissed');
+      setToast({ kind: 'info', title: 'Draft dismissed', text: 'The staged Rovo draft was discarded. Nothing active changed.' });
+    });
   const runReadiness = () =>
     run(async () => {
       if (!shift) return;
@@ -300,9 +339,12 @@ export function App() {
 
   return (
     <div className="app">
-      <Header state={state} busy={busy} mock={MOCK_MODE} onPreset={(id) => void loadPreset(id)} onCustom={openCustom} onAddData={() => setShowCustom(true)} onReadiness={() => void runReadiness()} onAudit={() => void runAudit()} />
+      <Header state={state} busy={busy} mock={MOCK_MODE} onPreset={(id) => void loadPreset(id)} onCustom={openCustom} onAddData={() => openModal(state?.hasCustomScenario === true ? (state.customInput ?? null) : null)} onReadiness={() => void runReadiness()} onAudit={() => void runAudit()} />
       {state && <ActiveRoleBar role={role} />}
       <main className="content">
+        {state?.stagedDraft && (
+          <StagedDraftBanner staged={state.stagedDraft} busy={busy} onApprove={() => void approveDraft()} onEdit={() => openModal(state.stagedDraft?.draft ?? null)} onDismiss={() => void dismissDraft()} />
+        )}
         {error && (
           <div role="alert" className="banner">
             <strong>Request failed:</strong> {friendlyError(error).text}
@@ -361,6 +403,7 @@ export function App() {
               <RovoPanel
                 batchName={shift.batchName}
                 shiftId={shift.shiftId}
+                onCheckDraft={checkDraftNote}
                 onCopied={(ok) =>
                   setToast(ok ? { kind: 'ok', title: 'Prompt copied', text: 'Paste it into the SafeRange Shift Reporter.' } : { kind: 'info', title: 'Copy blocked', text: 'The prompt is selected. Press Ctrl+C to copy it.' })
                 }
@@ -369,7 +412,7 @@ export function App() {
           </>
         )}
       </main>
-      {showCustom && <CustomSetupModal busy={busy} onClose={() => setShowCustom(false)} onSubmit={saveCustom} />}
+      {showCustom && <CustomSetupModal busy={busy} initial={modalInitial} onClose={() => setShowCustom(false)} onSubmit={saveCustom} onCheckDraft={refreshDraft} />}
       {inspected && state && <EvidenceInspector link={inspected} preset={state.preset} onClose={closeInspector} />}
     </div>
   );

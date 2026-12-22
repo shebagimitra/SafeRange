@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as bridge from '../src/bridge';
 import { App } from '../src/App';
-import { resetMock } from '../src/mockBridge';
+import { mockStageDraft, resetMock } from '../src/mockBridge';
 import type { PresetId, ResolverName } from '../src/types';
 import { formatVersion, friendlyError, isDemoUrl } from '../src/util';
 
@@ -803,18 +803,25 @@ describe('P8A custom data onboarding', () => {
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
-  it('opens the setup modal from the Custom tab while nothing is saved', async () => {
+  it('header shows only + Add Your Data before a custom plant is saved, then Custom plus Edit Custom (prefilled)', async () => {
     const user = userEvent.setup();
-    const calls = spyBridge();
+    spyBridge();
     render(<App />);
     await ready();
-    await user.click(screen.getByRole('button', { name: 'Custom' }));
-    expect(await screen.findByRole('dialog', { name: 'Add Your Data' })).toBeInTheDocument();
-    expect(calls).not.toContain('loadCustomScenario');
-    await user.click(screen.getByRole('button', { name: 'Close' }));
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Custom' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Edit Custom' })).not.toBeInTheDocument();
+    const dialog = await openModal(user);
+    await user.click(within(dialog).getByRole('button', { name: 'Fill Example (Cold Storage Ammonia Plant)' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Save and Load My Plant' }));
+    await waitFor(() => expect(active()).toHaveTextContent('Freezer Hall Evening Shift'));
+    expect(screen.getByRole('button', { name: 'Custom', pressed: true })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Edit Custom' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '+ Add Your Data' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Edit Custom' }));
+    const edit = await screen.findByRole('dialog', { name: 'Add Your Data' });
+    expect(within(edit).getByLabelText('Facility name')).toHaveValue('Cold Storage Ammonia Plant');
+    expect(within(edit).getByLabelText('Asset ID')).toHaveValue('AMM-COMP-02');
   });
-
   it('Import JSON: shows the Rovo prompt helpers, live validation and a preview, then loads the plant', async () => {
     const user = userEvent.setup();
     spyBridge();
@@ -865,6 +872,75 @@ describe('P8A custom data onboarding', () => {
     expect(await within(dialog).findByTestId('custom-server-error')).toHaveTextContent('Asset ID is reserved');
     expect(screen.getByRole('dialog', { name: 'Add Your Data' })).toBeInTheDocument();
     expect(active()).toHaveTextContent('Water Distillation Trainer Run 107');
+  });
+});
+describe('P8B Rovo staged draft', () => {
+  const FLAT = { facilityName: 'Riverside Boiler House', assetName: 'Boiler 3', assetId: 'boiler 3', sensorName: 'Steam pressure (bar)', sensorUpperLimit: 12, sopId: 'sop-boiler-01', sopTitle: 'Boiler Round Checks', step1Title: 'Check water level glass', step2Title: 'Record steam pressure', step3Title: 'Inspect burner flame' };
+
+  it('shows the review card on load, Approve & Load activates the plant and clears the card', async () => {
+    const user = userEvent.setup();
+    const calls = spyBridge();
+    await mockStageDraft(FLAT);
+    render(<App />);
+    await ready();
+    const card = await screen.findByTestId('staged-draft');
+    expect(within(card).getByRole('heading', { name: 'Rovo Draft Ready for Review' })).toBeInTheDocument();
+    expect(card).toHaveTextContent('Riverside Boiler House');
+    expect(card).toHaveTextContent('BOILER-3');
+    expect(card).toHaveTextContent('SOP-BOILER-01');
+    expect(card).toHaveTextContent('12');
+    expect(card).toHaveTextContent('Inspect burner flame');
+    expect(active()).toHaveTextContent('Water Distillation Trainer Run 107');
+    await user.click(within(card).getByRole('button', { name: 'Approve & Load Into Control Room' }));
+    await waitFor(() => expect(active()).toHaveTextContent('Riverside Boiler House Shift 01'));
+    await waitFor(() => expect(screen.getByTestId('readiness-badge')).toHaveTextContent('PASS'));
+    expect(screen.queryByTestId('staged-draft')).not.toBeInTheDocument();
+    expect(calls).toContain('saveCustomScenario');
+    expect(screen.getByRole('button', { name: 'Custom', pressed: true })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Edit Custom' })).toBeInTheDocument();
+    expect(within(screen.getByRole('list', { name: 'Shift checklist' })).getAllByRole('listitem')[0]).toHaveTextContent('Check water level glass');
+    await waitFor(() => expect(screen.getByTestId('gate-verdict')).toHaveTextContent('BLOCKED'));
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('Check for Rovo Draft in the Rovo panel surfaces a draft staged after load, and Dismiss Draft removes it without touching the active plant', async () => {
+    const user = userEvent.setup();
+    const calls = spyBridge();
+    render(<App />);
+    await ready();
+    expect(screen.queryByTestId('staged-draft')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Check for Rovo Draft' }));
+    expect(await screen.findByText(/No Rovo draft found yet/)).toBeInTheDocument();
+    await mockStageDraft(FLAT);
+    await user.click(screen.getByRole('button', { name: 'Check for Rovo Draft' }));
+    const card = await screen.findByTestId('staged-draft');
+    expect(card).toHaveTextContent('Riverside Boiler House');
+    await user.click(within(card).getByRole('button', { name: 'Dismiss Draft' }));
+    await waitFor(() => expect(screen.queryByTestId('staged-draft')).not.toBeInTheDocument());
+    expect(calls).toContain('dismissStagedDraft');
+    expect(active()).toHaveTextContent('Water Distillation Trainer Run 107');
+    await user.click(screen.getByRole('button', { name: 'Check for Rovo Draft' }));
+    expect(await screen.findAllByText(/No Rovo draft found yet/)).not.toHaveLength(0);
+    expect(screen.queryByTestId('staged-draft')).not.toBeInTheDocument();
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('Review / Edit in Form opens the modal pre-populated, and the modal Rovo tab can check for a draft', async () => {
+    const user = userEvent.setup();
+    spyBridge();
+    await mockStageDraft(FLAT);
+    render(<App />);
+    await ready();
+    await user.click(within(await screen.findByTestId('staged-draft')).getByRole('button', { name: 'Review / Edit in Form' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Add Your Data' });
+    expect(within(dialog).getByLabelText('Facility name')).toHaveValue('Riverside Boiler House');
+    expect(within(dialog).getByLabelText('Asset ID')).toHaveValue('BOILER-3');
+    expect(within(dialog).getByLabelText('Step 3 title')).toHaveValue('Inspect burner flame');
+    await user.click(within(dialog).getByRole('tab', { name: 'Import JSON (Drafted with Rovo)' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Check for Rovo Draft' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(screen.getByTestId('staged-draft')).toBeInTheDocument();
   });
 });
 // Resets the module registry, so it runs last: the mock bridge state of earlier tests is no longer needed.

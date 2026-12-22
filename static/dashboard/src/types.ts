@@ -20,6 +20,15 @@ export interface DashboardState {
   hasCustomScenario?: boolean;
   customStepTitles?: Record<string, string>;
   customFacilityName?: string;
+  customInput?: CustomScenarioInput;
+  /** Rovo-staged draft waiting for human approval. */
+  stagedDraft?: StagedDraft;
+}
+/** A custom plant draft staged by the Rovo action stage-custom-draft. */
+export interface StagedDraft {
+  draft: CustomScenarioInput;
+  stagedAtIso: string;
+  source: 'ROVO';
 }
 
 export interface HeartbeatAuditSummary {
@@ -96,6 +105,8 @@ export interface ResolverMap {
   acknowledgeDriftHold: { req: DriftHoldPayload; res: ReadinessReport };
   saveCustomScenario: { req: CustomScenarioInput; res: DashboardState };
   loadCustomScenario: { req: undefined; res: DashboardState };
+  getStagedDraft: { req: undefined; res: StagedDraft | null };
+  dismissStagedDraft: { req: undefined; res: { cleared: true } };
   syncSopToConfluence: { req: undefined; res: SopSyncResult };
 }
 export type ResolverName = keyof ResolverMap;

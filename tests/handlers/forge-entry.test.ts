@@ -35,7 +35,7 @@ vi.mock('@forge/api', () => ({
   }),
 }));
 import { kvs } from '@forge/kvs';
-import { handler, heartbeatTrigger, rovoGetDriftHistory, rovoRunReadinessCheck, shiftWorkflowValidator } from '../../src/index';
+import { handler, heartbeatTrigger, rovoGetDriftHistory, rovoRunReadinessCheck, rovoStageCustomDraft, shiftWorkflowValidator } from '../../src/index';
 import { createHandlerDeps } from '../../src/forge/runtime';
 import { createSeedLoader } from '../../src/seed/normalize';
 import { shiftKey, sopFallbackKey } from '../../src/shared/atlassian-clients';
@@ -58,7 +58,9 @@ const RESOLVER_NAMES = [
   'approveWaiver',
   'checkWorkflowGate',
   'getCurrentActor',
+  'dismissStagedDraft',
   'getDashboardState',
+  'getStagedDraft',
   'injectSimulatedEvent',
   'loadCleanBaseline',
   'loadCustomScenario',
@@ -89,7 +91,7 @@ beforeEach(() => {
 });
 
 describe('resolver registration', () => {
-  it('registers all sixteen dashboard resolver functions and no others', async () => {
+  it('registers all eighteen dashboard resolver functions and no others', async () => {
     await seedActivePreset();
     const settled = await Promise.allSettled(RESOLVER_NAMES.map((name) => definition(name)({ payload: {} })));
     for (const outcome of settled) {
@@ -406,5 +408,30 @@ describe('custom plant resolvers through the Forge handler', () => {
     const back = (await definition('loadCustomScenario')({})) as { isCustomActive: boolean; customStepTitles: Record<string, string> };
     expect(back).toMatchObject({ isCustomActive: true, customStepTitles: { S1: 'Confirm compressor ID' } });
     for (const [, value] of vi.mocked(kvs.set).mock.calls) expect(value ?? null).not.toBeNull();
+  });
+});
+
+describe('Rovo stage-custom-draft handler', () => {
+  const flat = { facilityName: 'Riverside Boiler House', assetName: 'Boiler 3', assetId: 'boiler-3', sensorName: 'Steam pressure (bar)', sensorUpperLimit: 12, sopId: 'sop-boiler-01', sopTitle: 'Boiler Round Checks', step1Title: 'Check water level glass', step2Title: 'Record steam pressure' };
+  it('rovoStageCustomDraft stages only custom:draft; getStagedDraft and dismissStagedDraft resolvers read and delete it', async () => {
+    await seedActivePreset();
+    const activeBefore = structuredClone(store.get('preset:active'));
+    const out = (await rovoStageCustomDraft(flat)) as { staged: boolean; summary: string };
+    expect(out.staged).toBe(true);
+    expect(out.summary).toContain('Approve & Load');
+    expect(store.get('preset:active')).toEqual(activeBefore);
+    expect(store.has('preset:custom')).toBe(false);
+    expect(store.get('custom:draft')).toMatchObject({ source: 'ROVO', draft: { assetId: 'BOILER-3' } });
+    await expect(definition('getStagedDraft')({})).resolves.toMatchObject({ source: 'ROVO', draft: { sopId: 'SOP-BOILER-01' } });
+    expect(((await definition('getDashboardState')({})) as { stagedDraft?: unknown }).stagedDraft).toBeDefined();
+    await expect(definition('dismissStagedDraft')({})).resolves.toEqual({ cleared: true });
+    expect(store.has('custom:draft')).toBe(false);
+    await expect(definition('getStagedDraft')({})).resolves.toBeNull();
+    for (const [, value] of vi.mocked(kvs.set).mock.calls) expect(value ?? null).not.toBeNull();
+  });
+  it('rejects an incomplete draft loudly and never writes custom:draft', async () => {
+    await expect(rovoStageCustomDraft({ ...flat, step2Title: undefined })).rejects.toMatchObject({ code: 'PAYLOAD_INVALID' });
+    await expect(rovoStageCustomDraft({ ...flat, assetId: 'NUC-BENCH-01' })).rejects.toMatchObject({ code: 'CUSTOM_ID_RESERVED' });
+    expect(store.has('custom:draft')).toBe(false);
   });
 });

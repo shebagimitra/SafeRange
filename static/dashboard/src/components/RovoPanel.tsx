@@ -5,9 +5,12 @@ interface Props {
   batchName: string;
   shiftId: string;
   onCopied: (ok: boolean) => void;
+  /** Looks for a draft Rovo staged; resolves to a status line. */
+  onCheckDraft?: () => Promise<string>;
 }
 
-export function RovoPanel({ batchName, shiftId, onCopied }: Props) {
+export function RovoPanel({ batchName, shiftId, onCopied, onCheckDraft }: Props) {
+  const [draftNote, setDraftNote] = useState<string | null>(null);
   const prompt = `Brief me on ${batchName} (${shiftId}) before handover.`;
   const field = useRef<HTMLInputElement>(null);
   const [fallback, setFallback] = useState<string | null>(null);
@@ -51,6 +54,13 @@ export function RovoPanel({ batchName, shiftId, onCopied }: Props) {
         <input ref={field} readOnly value={prompt} aria-label="Rovo prompt" onFocus={(e) => e.currentTarget.select()} />
         <button className="btn-secondary" onClick={() => void copy()}>Copy Prompt</button>
       </div>
+      {onCheckDraft && (
+        <div className="prompt-row">
+          <span className="muted small">Asked Rovo to set up a custom facility?</span>
+          <button className="btn-secondary" onClick={() => void onCheckDraft().then(setDraftNote)}>Check for Rovo Draft</button>
+        </div>
+      )}
+      {draftNote !== null && <p className="rovo-fallback" role="status">{draftNote}</p>}
       {fallback !== null && <p className="rovo-fallback" role="status">{fallback}</p>}
     </section>
   );

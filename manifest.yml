@@ -25,14 +25,17 @@ modules:
         ALWAYS call run-readiness-check to retrieve stored readiness check records and get-drift-history to retrieve stored heartbeat records before answering.
         Report only what the actions return. NEVER fabricate, estimate or guess numbers or statuses.
         If an action fails or returns nothing, say so and report the error as given.
+        When a user asks to set up a custom facility shift, gather the required fields conversationally, call stage-custom-draft, and tell the user to review and approve the staged draft in the SafeRange Control Room.
         Do not give safety, regulatory, legal or medical advice.
         ALWAYS end by stating that the output is informational only and that a human shift supervisor reviews it and decides next steps.
       conversationStarters:
         - Summarize the latest stored readiness check for this shift.
         - Show the stored heartbeat trend for this asset.
+        - Help me set up a custom facility shift in SafeRange
       actions:
         - run-readiness-check
         - get-drift-history
+        - stage-custom-draft
   action:
     - key: run-readiness-check
       name: Run readiness check
@@ -62,6 +65,62 @@ modules:
           type: string
           required: false
           description: Asset to assess. Defaults to the active shift's asset.
+    - key: stage-custom-draft
+      name: Stage custom draft
+      function: rovo-stage-draft
+      actionVerb: CREATE
+      description: Stages a custom facility shift configuration (equipment, SOP, sensor limit and checklist steps) as a draft in SafeRange. The draft is not active until a person approves it in the SafeRange Control Room.
+      inputs:
+        facilityName:
+          title: Facility name
+          type: string
+          required: true
+          description: Name of the facility.
+        assetName:
+          title: Equipment name
+          type: string
+          required: true
+          description: Name of the main piece of equipment.
+        assetId:
+          title: Asset ID
+          type: string
+          required: true
+          description: Short equipment id, for example BOILER-03. Letters, digits, hyphen and underscore only.
+        sensorName:
+          title: Sensor name
+          type: string
+          required: true
+          description: Name of the sensor to track, for example Discharge pressure (psi).
+        sensorUpperLimit:
+          title: Sensor upper limit
+          type: number
+          required: true
+          description: Positive upper limit for the sensor reading.
+        sopId:
+          title: SOP ID
+          type: string
+          required: true
+          description: Short SOP id, for example SOP-BOILER-01.
+        sopTitle:
+          title: SOP title
+          type: string
+          required: true
+          description: Title of the SOP.
+        step1Title:
+          title: Checklist step 1
+          type: string
+          required: true
+          description: Plain-English title of the first checklist step.
+        step2Title:
+          title: Checklist step 2
+          type: string
+          required: true
+          description: Plain-English title of the second checklist step.
+        step3Title:
+          title: Checklist step 3
+          type: string
+          required: false
+          description: Optional third checklist step.
   function:
     - key: resolver
       handler: index.handler
@@ -73,6 +132,8 @@ modules:
       handler: index.rovoRunReadinessCheck
     - key: rovo-drift
       handler: index.rovoGetDriftHistory
+    - key: rovo-stage-draft
+      handler: index.rovoStageCustomDraft
 resources:
   - key: dashboard
     path: static/dashboard/dist

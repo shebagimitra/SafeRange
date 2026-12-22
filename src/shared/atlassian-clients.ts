@@ -24,6 +24,8 @@ export type DriftReviewKey = `drift-review:${string}`;
 /** The user's saved custom plant (never overwritten by demo presets) and its metadata (display names, custom-active flag, original input). */
 export type CustomPresetKey = 'preset:custom';
 export type CustomMetaKey = 'custom:meta';
+/** A custom plant staged by the Rovo action stage-custom-draft; it only becomes active after a human approves it on the dashboard. */
+export type CustomDraftKey = 'custom:draft';
 export type StorageKey =
   | PresetActiveKey
   | ShiftKey
@@ -35,7 +37,8 @@ export type StorageKey =
   | TwgFallbackKey
   | DriftReviewKey
   | CustomPresetKey
-  | CustomMetaKey;
+  | CustomMetaKey
+  | CustomDraftKey;
 
 /** Minimal Forge Storage surface. `get` resolves undefined for an absent key; values are validated by the caller. */
 export interface StorageAdapter {
@@ -192,4 +195,14 @@ export function customPresetKey(): CustomPresetKey {
  */
 export function customMetaKey(): CustomMetaKey {
   return 'custom:meta';
+}
+
+/**
+ * Key of the Rovo-staged custom plant draft.
+ * IN: none.
+ * OUT: 'custom:draft'.
+ * FAILS-WITH: never throws.
+ */
+export function customDraftKey(): CustomDraftKey {
+  return 'custom:draft';
 }

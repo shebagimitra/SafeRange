@@ -23,7 +23,9 @@ import {
   acknowledgeLatestSop,
   approveWaiver,
   checkWorkflowGate,
+  dismissStagedDraft,
   getDashboardState,
+  getStagedDraft,
   injectSimulatedEvent,
   loadCleanBaseline,
   loadCustomScenario,
@@ -31,6 +33,7 @@ import {
   logStepCheck,
   requestWaiver,
   saveCustomScenario,
+  stageCustomDraft,
   triggerHeartbeatAudit,
 } from './handlers/resolvers';
 import { getDriftHistory, runReadinessCheck } from './handlers/rovo';
@@ -146,6 +149,8 @@ resolver.define('acknowledgeDriftHold', async ({ payload }: ResolverRequest) =>
   acknowledgeDriftHold(createHandlerDeps(), await applyActorMode(payload, (actor) => ({ reviewerId: actor.accountId, reviewerRoles: actor.isSafetyOfficer ? ['SAFETY_OFFICER'] : [] }))),
 );
 resolver.define('saveCustomScenario', ({ payload }: ResolverRequest) => saveCustomScenario(createHandlerDeps(), payload));
+resolver.define('getStagedDraft', () => getStagedDraft(createHandlerDeps()));
+resolver.define('dismissStagedDraft', () => dismissStagedDraft(createHandlerDeps()));
 resolver.define('loadCustomScenario', () => loadCustomScenario(createHandlerDeps()));
 resolver.define('syncSopToConfluence', () => syncActiveSopToConfluence(createHandlerDeps()));
 resolver.define('checkWorkflowGate', ({ payload }: ResolverRequest) => checkWorkflowGate(createHandlerDeps(), payload));
@@ -162,6 +167,16 @@ export const handler = resolver.getDefinitions();
 export async function rovoRunReadinessCheck(payload?: unknown): Promise<ReadinessReport> {
   const deps = createHandlerDeps();
   return runReadinessCheck(deps, await resolveRovoIds(deps, payload, ['shiftId', 'assetId']));
+}
+
+/**
+ * Rovo action stage-custom-draft: stages a custom plant draft in Forge Storage for human approval on the dashboard. Never changes the active scenario.
+ * IN: payload: unknown (flat primitives, see stageCustomDraft).
+ * OUT: { staged: true, summary, draft }.
+ * FAILS-WITH: SafeRangeError from the C8 handler (PAYLOAD_INVALID, CUSTOM_ID_RESERVED, STORAGE_FAILED).
+ */
+export async function rovoStageCustomDraft(payload?: unknown): ReturnType<typeof stageCustomDraft> {
+  return stageCustomDraft(createHandlerDeps(), payload);
 }
 
 /**

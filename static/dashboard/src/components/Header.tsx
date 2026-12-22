@@ -9,8 +9,9 @@ interface Props {
   busy: boolean;
   mock: boolean;
   onPreset: (id: PresetId) => void;
-  /** Custom tab: loads the saved custom plant, or opens the setup modal when none is saved yet. */
+  /** Custom tab (shown only once a custom plant is saved): loads it. */
   onCustom: () => void;
+  /** Opens the setup modal: add data (nothing saved yet) or edit the saved custom plant. */
   onAddData: () => void;
   onReadiness: () => void;
   onAudit: () => void;
@@ -36,11 +37,13 @@ export function Header({ state, busy, mock, onPreset, onCustom, onAddData, onRea
                 {PRESET_LABELS[id]}
               </button>
             ))}
-            <button disabled={busy} aria-pressed={state.isCustomActive === true} onClick={onCustom} title={state.hasCustomScenario ? 'Load your saved custom plant' : 'No custom plant saved yet: opens setup'}>
-              Custom
-            </button>
+            {state.hasCustomScenario === true && (
+              <button disabled={busy} aria-pressed={state.isCustomActive === true} onClick={onCustom} title="Load your saved custom plant">
+                Custom
+              </button>
+            )}
           </div>
-          <button className="btn-add-data" disabled={busy} onClick={onAddData}>+ Add Your Data</button>
+          <button className={state.hasCustomScenario === true ? 'btn-edit-custom' : 'btn-add-data'} disabled={busy} onClick={onAddData}>{state.hasCustomScenario === true ? 'Edit Custom' : '+ Add Your Data'}</button>
           <div className="pills">
             <span className="pill-batch" data-testid="active-batch">
               {shift.batchName} &middot; {shift.shiftId}
